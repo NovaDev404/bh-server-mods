@@ -15,6 +15,7 @@
 
 // --- Native Includes ---
 #include <objc/runtime.h>
+#include "command_hook_lock.h"
 
 #ifndef nil
 #define nil (id)0
@@ -56,7 +57,7 @@
 // Utils
 #define SEL_FILL_LONG   "fillTile:atPos:withType:dataA:dataB:placedByClient:saveDict:placedByBlockhead:placedByClientName:"
 #define SEL_CMD         "handleCommand:issueClient:"
-#define SEL_CHAT        "sendChatMessage:sendToClients:"
+#define SEL_CHAT        "sendChatMessage:displayNotification:sendToClients:"
 #define SEL_UTF8        "UTF8String"
 #define SEL_STR         "stringWithUTF8String:"
 
@@ -619,9 +620,18 @@ static void* WE_U_Init(void* arg) {
     
     Class clsServer = objc_getClass(TARGET_SERVER_CLASS);
     if (clsServer) {
-        Method mCmd = class_getInstanceMethod(clsServer, sel_registerName(SEL_CMD));
-        WE_U_Real_Cmd = (WE_CmdFunc)method_getImplementation(mCmd);
-        method_setImplementation(mCmd, (IMP)WE_U_Hook_Cmd);
+        int hook_lock_fd = BH_CommandHookLock();
+        if (hook_lock_fd >= 0) {
+            Method mCmd = class_getInstanceMethod(clsServer, sel_registerName(SEL_CMD));
+            if (mCmd) {
+                WE_U_Real_Cmd = (WE_CmdFunc)method_getImplementation(mCmd);
+                method_setImplementation(mCmd, (IMP)WE_U_Hook_Cmd);
+                printf("[WE] Command hook installed.\\n");
+            } else {
+                printf("[WE] Command method not found.\\n");
+            }
+            BH_CommandHookUnlock(hook_lock_fd);
+        }
         Method mChat = class_getInstanceMethod(clsServer, sel_registerName(SEL_CHAT));
         WE_U_Real_Chat = (WE_ChatFunc)method_getImplementation(mChat);
     }
