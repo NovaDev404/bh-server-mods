@@ -17,7 +17,7 @@
 #define MS_SERVER_CLASS "BHServer"
 
 // --- IMP TYPES ---
-typedef id (*MS_CmdFunc)(id, SEL, id, id);
+typedef void (*MS_CmdFunc)(id, SEL, id, id);
 typedef void (*MS_ChatFunc)(id, SEL, id, BOOL, id);
 typedef id (*MS_SpawnFunc)(id, SEL, long long, int, id, BOOL, BOOL, id);
 typedef id (*MS_AllocFunc)(id, SEL);
@@ -204,9 +204,9 @@ void MSpawn_Execute(id dynWorld, id player, int mobID, int qty, int breed, bool 
     }
 }
 
-id Hook_MSpawn_Cmd(id self, SEL _cmd, id cmdStr, id client) {
+void Hook_MSpawn_Cmd(id self, SEL _cmd, id cmdStr, id client) {
     const char* raw = MSpawn_CStr(cmdStr);
-    if (!raw || strncmp(raw, "/spawn", 6) != 0) return Real_MSpawn_Cmd(self, _cmd, cmdStr, client);
+    if (!raw || strncmp(raw, "/spawn", 6) != 0) { Real_MSpawn_Cmd(self, _cmd, cmdStr, client); return; }
     
     id pool = MSpawn_Pool();
     char buf[256]; strncpy(buf, raw, 255);
@@ -226,7 +226,7 @@ id Hook_MSpawn_Cmd(id self, SEL _cmd, id cmdStr, id client) {
     if (argCount < 3) {
         MSpawn_Chat(self, "[Usage] /spawn <mob> <qty> <player> [variant/baby/force...]");
         MSpawn_Drain(pool);
-        return nil;
+        return;
     }
     
     char* sMob = args[0];
@@ -242,7 +242,7 @@ id Hook_MSpawn_Cmd(id self, SEL _cmd, id cmdStr, id client) {
     if (!target) {
         MSpawn_Chat(self, "[Error] Player not found.");
         MSpawn_Drain(pool);
-        return nil;
+        return;
     }
     
     int qty = atoi(sQty);
@@ -302,7 +302,7 @@ id Hook_MSpawn_Cmd(id self, SEL _cmd, id cmdStr, id client) {
     }
     
     MSpawn_Drain(pool);
-    return nil;
+    return;
 }
 
 static void* MSpawn_Init(void* arg) {
