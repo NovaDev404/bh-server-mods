@@ -331,9 +331,10 @@ static bool IronDome_HasCMPXCHG16B(void) {
 /* Installing while a server thread is already executing an ENet entry point
  * could leave that thread part-way through the prologue being replaced. The
  * constructor therefore only installs this binary patch while it is the sole
- * process thread. This is expected for startup loading (LD_PRELOAD); a late
- * dlopen deliberately leaves the ENet hook disabled instead of risking a
- * live-code race. */
+ * process thread. It must run before other preloaded plugins create worker
+ * threads; the server manager orders this library first at constructor time.
+ * A late dlopen deliberately leaves the ENet hook disabled rather than risk
+ * a live-code race. */
 static bool IronDome_IsSingleThreaded(void) {
     DIR *tasks = opendir("/proc/self/task");
     if (!tasks) return false;
@@ -472,7 +473,7 @@ static bool IronDome_SetupENetHook(void) {
         return false;
     }
     if (!IronDome_IsSingleThreaded()) {
-        printf("[IronDome] ENet filter unavailable: server already has multiple threads; load this plugin at startup.\n");
+        printf("[IronDome] ENet filter unavailable: server already has multiple threads; ensure anti_dos_attacks.so initialises before thread-creating plugins.\n");
         return false;
     }
 
