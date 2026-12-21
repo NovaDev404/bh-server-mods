@@ -1,127 +1,256 @@
-// MADE: BY FER THE WILD SHADOW (NO ONE MADE THIS POSSIBLE EARLIER)
+/*
+ * Blockheads world-size patch.
+ *
+ * CommandLineDelegate.h declares credit as int. Keep this hook ABI-identical
+ * to that declaration. World dimensions are validated before being passed to
+ * either loadWorld or the World initializer.
+ */
 
 #define _GNU_SOURCE
+
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <string.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
 #include <getopt.h>
 
-// --- TYPEDEFS ---
-typedef void (*LoadWorld_PTR)(id, SEL, id, id, id, int, int, int, float, id, id, id, BOOL, BOOL);
-typedef id (*InitWorld_PTR)(id, SEL, id, id, id, id, id, id, id, id, id, int, int, id, BOOL);
-typedef int (*GetOpt_PTR)(int argc, char * const argv[], const char *optstring, const struct option *longopts, int *longindex);
+#define SIZE_DEFAULT_WORLD_WIDTH 512L
+#define SIZE_MAX_WORLD_WIDTH     32768L
+#define SIZE_MAX_MULTIPLIER      (SIZE_MAX_WORLD_WIDTH / SIZE_DEFAULT_WORLD_WIDTH)
 
-// --- VARIABLES GLOBALES ESTATICAS ---
-static LoadWorld_PTR size_original_LoadWorld = NULL;
-static InitWorld_PTR size_original_InitWorld = NULL;
-static GetOpt_PTR size_original_getopt_long_only = NULL;
+typedef void (*Size_LoadWorldIMP)(id, SEL, id, id, id,
+                                  int, int, int, int,
+                                  id, id, id, BOOL, BOOL);
+typedef id (*Size_InitWorldIMP)(id, SEL,
+                                id, id, id, id, id, id, id, id, id,
+                                int, int, id, BOOL);
+typedef int (*Size_GetoptLongOnlyIMP)(int, char * const[],
+                                      const char *, const struct option *,
+                                      int *);
 
-static int size_hooks_installed = 0;
-// Inicializamos en 0. 0 significa "MODO PASIVO" (No forzar nada)
-static int TARGET_MACRO_WIDTH = 0;
+static Size_LoadWorldIMP Size_OriginalLoadWorld = NULL;
+static Size_InitWorldIMP Size_OriginalInitWorld = NULL;
+static Size_GetoptLongOnlyIMP Size_OriginalGetoptLongOnly = NULL;
 
-// --- HELPERS ---
-static int get_int_ivar_safe(id object, const char* ivarName) {
-    if (!object) return -1;
-    Ivar ivar = class_getInstanceVariable(object_getClass(object), ivarName);
-    if (ivar) {
-        ptrdiff_t offset = ivar_getOffset(ivar);
-        int* ptr = (int*)((char*)object + offset);
-        return *ptr;
-    }
-    return -2;
-}
+static bool Size_LoadWorldHookInstalled = false;
+static bool Size_InitWorldHookInstalled = false;
+static int Size_TargetMacroWidth = 0;
 
-static void set_int_ivar_safe(id object, const char* ivarName, int value) {
-    if (!object) return;
-    Ivar ivar = class_getInstanceVariable(object_getClass(object), ivarName);
-    if (ivar) {
-        ptrdiff_t offset = ivar_getOffset(ivar);
-        int* ptr = (int*)((char*)object + offset);
-        *ptr = value; 
-    }
-}
+static bool Size_ParseInteger(const char *text,
+                              long minimum,
+                              long maximum,
+                              long *result) {
+    if (!text || !*text || !result) return false;
 
-// --- PAYLOAD ---
-static void size_hooked_LoadWorld(id self, SEL _cmd, id saveDict, id saveID, id port, int maxP, int delay, int widthMacro, float credit, id salt, id owner, id privacy, BOOL convert, BOOL noExit) {
-    
-    char* env_raw = getenv("BH_RAW");
-    char* env_mul = getenv("BH_MUL");
-    
-    // Por defecto 0 (Modo Pasivo)
-    int calculated_size = 0;
+    errno = 0;
+    char *end = NULL;
+    long value = strtol(text, &end, 10);
 
-    if (env_raw) {
-        calculated_size = atoi(env_raw);
-    } 
-    else if (env_mul) {
-        int mul = atoi(env_mul);
-        calculated_size = 512 * mul;
+    if (errno == ERANGE || end == text || !end || *end != '\0' ||
+        value < minimum || value > maximum) {
+        return false;
     }
 
-    // Guardamos el target globalmente
-    TARGET_MACRO_WIDTH = calculated_size;
-
-    // Decidir qué tamaño pasar al juego:
-    // Si TARGET > 0, pasamos nuestro tamaño personalizado.
-    // Si TARGET == 0 (Opción 1), pasamos 'widthMacro' original sin tocarlo.
-    int size_to_pass = (TARGET_MACRO_WIDTH > 0) ? TARGET_MACRO_WIDTH : widthMacro;
-
-    if (size_original_LoadWorld)
-        size_original_LoadWorld(self, _cmd, saveDict, saveID, port, maxP, delay, size_to_pass, credit, salt, owner, privacy, convert, noExit);
+    *result = value;
+    return true;
 }
 
-// --- FORCE MEMORY OVERWRITE ---
-static id size_hooked_InitWorld(id self, SEL _cmd, id winInfo, id cache, id delegate, id saveID, id name, id client, id server, id mpData, id hostData, int saveDelay, int widthMacro, id rules, BOOL expert) {
-    
-    // 1. Dejar que el juego cargue (leyendo el savefile)
-    id result = size_original_InitWorld(self, _cmd, winInfo, cache, delegate, saveID, name, client, server, mpData, hostData, saveDelay, widthMacro, rules, expert);
-    
-    // 2. SOLO INTERVENIR SI EL USUARIO PIDIÓ CAMBIOS EXPLICITOS
-    // Si TARGET_MACRO_WIDTH es 0 (Opción 1), este bloque se salta y respeta lo que cargó el save (x16, x4, etc).
-    if (result && TARGET_MACRO_WIDTH > 0) {
-        int current = get_int_ivar_safe(result, "worldWidthMacro");
-        if (current != TARGET_MACRO_WIDTH) {
-            // Solo forzamos si hay una discrepancia Y el usuario pidió un tamaño específico
-            set_int_ivar_safe(result, "worldWidthMacro", TARGET_MACRO_WIDTH);
+static int Size_ReadRequestedWidth(void) {
+    const char *raw = getenv("BH_RAW");
+    const char *multiplier = getenv("BH_MUL");
+    long parsed = 0;
+
+    if (raw) {
+        if (!Size_ParseInteger(raw, 1L, SIZE_MAX_WORLD_WIDTH, &parsed)) {
+            fprintf(stderr,
+                    "[WORLD-SIZE] Ignoring invalid BH_RAW; expected 1..%ld.\n",
+                    SIZE_MAX_WORLD_WIDTH);
+            return 0;
+        }
+        return (int)parsed;
+    }
+
+    if (multiplier) {
+        if (!Size_ParseInteger(multiplier, 1L,
+                              SIZE_MAX_MULTIPLIER, &parsed)) {
+            fprintf(stderr,
+                    "[WORLD-SIZE] Ignoring invalid BH_MUL; expected 1..%ld.\n",
+                    SIZE_MAX_MULTIPLIER);
+            return 0;
+        }
+
+        /* The validated bounds make this multiplication overflow-safe. */
+        return (int)(SIZE_DEFAULT_WORLD_WIDTH * parsed);
+    }
+
+    return 0;
+}
+
+static bool Size_ReadIntIvar(id object, const char *name, int *value) {
+    if (!object || !name || !value) return false;
+
+    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+    if (!ivar) return false;
+
+    const char *encoding = ivar_getTypeEncoding(ivar);
+    if (!encoding || encoding[0] != 'i') return false;
+
+    ptrdiff_t offset = ivar_getOffset(ivar);
+    if (offset < 0) return false;
+
+    memcpy(value, (const char *)object + offset, sizeof(*value));
+    return true;
+}
+
+static void Size_HookLoadWorld(id self, SEL command,
+                               id saveDict, id saveID, id port,
+                               int maxPlayers, int saveDelay,
+                               int worldWidthMacro, int credit,
+                               id cloudSalt, id ownerName, id privacy,
+                               BOOL convertToCustomRules, BOOL noExit) {
+    if (!Size_OriginalLoadWorld) {
+        fprintf(stderr, "[WORLD-SIZE] Original loadWorld implementation unavailable.\n");
+        return;
+    }
+
+    Size_TargetMacroWidth = Size_ReadRequestedWidth();
+    int widthToPass = Size_TargetMacroWidth > 0
+        ? Size_TargetMacroWidth
+        : worldWidthMacro;
+
+    if (Size_TargetMacroWidth > 0) {
+        fprintf(stderr, "[WORLD-SIZE] Requesting world width: %d macro tiles.\n",
+                Size_TargetMacroWidth);
+    }
+
+    Size_OriginalLoadWorld(self, command, saveDict, saveID, port,
+                           maxPlayers, saveDelay, widthToPass, credit,
+                           cloudSalt, ownerName, privacy,
+                           convertToCustomRules, noExit);
+}
+
+static id Size_HookInitWorld(id self, SEL command,
+                             id windowInfo, id cache, id delegate,
+                             id saveID, id name, id client, id server,
+                             id multiplayerWorldData, id serverHostData,
+                             int saveDelay, int worldWidthMacro,
+                             id customRules, BOOL expertMode) {
+    if (!Size_OriginalInitWorld) {
+        fprintf(stderr, "[WORLD-SIZE] Original World initializer unavailable.\n");
+        return nil;
+    }
+
+    /*
+     * Pass the validated size into the initializer itself. Do not rewrite
+     * worldWidthMacro after init: the constructor may already have allocated
+     * macro tiles and other size-dependent structures.
+     */
+    int widthToPass = Size_TargetMacroWidth > 0
+        ? Size_TargetMacroWidth
+        : worldWidthMacro;
+
+    id result = Size_OriginalInitWorld(
+        self, command, windowInfo, cache, delegate, saveID, name, client,
+        server, multiplayerWorldData, serverHostData, saveDelay,
+        widthToPass, customRules, expertMode);
+
+    if (result && Size_TargetMacroWidth > 0) {
+        int actualWidth = 0;
+        if (Size_ReadIntIvar(result, "worldWidthMacro", &actualWidth)) {
+            if (actualWidth != Size_TargetMacroWidth) {
+                fprintf(stderr,
+                        "[WORLD-SIZE] Initializer stored width %d (requested %d); leaving the constructed World untouched.\n",
+                        actualWidth, Size_TargetMacroWidth);
+            }
+        } else {
+            fprintf(stderr,
+                    "[WORLD-SIZE] Could not verify World.worldWidthMacro after initialisation.\n");
         }
     }
+
     return result;
 }
 
-// --- BOOTSTRAP ---
-static void install_size_hooks() {
-    if (size_hooks_installed) return;
-    
-    Class cmdClass = objc_getClass("CommandLineDelegate");
-    Class worldClass = objc_getClass("World");
-    
-    if (!cmdClass || !worldClass) return;
+static bool Size_InstallLoadWorldHook(void) {
+    Class commandClass = objc_getClass("CommandLineDelegate");
+    if (!commandClass) return false;
 
-    SEL selLoad = sel_registerName("loadWorldWithSaveDict:saveID:port:maxPlayers:saveDelay:worldWidthMacro:credit:cloudSalt:ownerName:privacy:convertToCustomRules:noExit:");
-    Method mLoad = class_getInstanceMethod(cmdClass, selLoad);
-    if (mLoad) {
-        size_original_LoadWorld = (LoadWorld_PTR)method_getImplementation(mLoad);
-        method_setImplementation(mLoad, (IMP)size_hooked_LoadWorld);
+    SEL selector = sel_registerName(
+        "loadWorldWithSaveDict:saveID:port:maxPlayers:saveDelay:"
+        "worldWidthMacro:credit:cloudSalt:ownerName:privacy:"
+        "convertToCustomRules:noExit:");
+    Method method = class_getInstanceMethod(commandClass, selector);
+    if (!method || method_getNumberOfArguments(method) != 14U) return false;
+
+    IMP current = method_getImplementation(method);
+    if (!current) return false;
+    if (current == (IMP)Size_HookLoadWorld) {
+        return Size_OriginalLoadWorld != NULL;
     }
 
-    SEL selInit = sel_registerName("initWithWindowInfo:cache:delegate:saveID:name:client:server:multiplayerWorldData:serverHostData:saveDelay:worldWidthMacro:customRules:expertMode:");
-    Method mInit = class_getInstanceMethod(worldClass, selInit);
-    if (mInit) {
-        size_original_InitWorld = (InitWorld_PTR)method_getImplementation(mInit);
-        method_setImplementation(mInit, (IMP)size_hooked_InitWorld);
-    }
+    IMP previous = method_setImplementation(method, (IMP)Size_HookLoadWorld);
+    if (!previous) return false;
 
-    size_hooks_installed = 1;
+    Size_OriginalLoadWorld = (Size_LoadWorldIMP)previous;
+    return true;
 }
 
-int getopt_long_only(int argc, char * const argv[], const char *optstring, const struct option *longopts, int *longindex) {
-    if (!size_hooks_installed) install_size_hooks();
-    
-    if (!size_original_getopt_long_only) {
-        size_original_getopt_long_only = dlsym(RTLD_NEXT, "getopt_long_only");
+static bool Size_InstallInitWorldHook(void) {
+    Class worldClass = objc_getClass("World");
+    if (!worldClass) return false;
+
+    SEL selector = sel_registerName(
+        "initWithWindowInfo:cache:delegate:saveID:name:client:server:"
+        "multiplayerWorldData:serverHostData:saveDelay:worldWidthMacro:"
+        "customRules:expertMode:");
+    Method method = class_getInstanceMethod(worldClass, selector);
+    if (!method || method_getNumberOfArguments(method) != 15U) return false;
+
+    IMP current = method_getImplementation(method);
+    if (!current) return false;
+    if (current == (IMP)Size_HookInitWorld) {
+        return Size_OriginalInitWorld != NULL;
     }
-    return size_original_getopt_long_only(argc, argv, optstring, longopts, longindex);
+
+    IMP previous = method_setImplementation(method, (IMP)Size_HookInitWorld);
+    if (!previous) return false;
+
+    Size_OriginalInitWorld = (Size_InitWorldIMP)previous;
+    return true;
+}
+
+static void Size_TryInstallHooks(void) {
+    if (!Size_LoadWorldHookInstalled)
+        Size_LoadWorldHookInstalled = Size_InstallLoadWorldHook();
+
+    if (!Size_InitWorldHookInstalled)
+        Size_InitWorldHookInstalled = Size_InstallInitWorldHook();
+}
+
+int getopt_long_only(int argc, char * const argv[],
+                     const char *optstring,
+                     const struct option *longopts,
+                     int *longindex) {
+    if (!Size_OriginalGetoptLongOnly) {
+        dlerror();
+        Size_OriginalGetoptLongOnly =
+            (Size_GetoptLongOnlyIMP)dlsym(RTLD_NEXT, "getopt_long_only");
+        if (dlerror()) Size_OriginalGetoptLongOnly = NULL;
+    }
+
+    Size_TryInstallHooks();
+
+    if (!Size_OriginalGetoptLongOnly) {
+        fprintf(stderr,
+                "[WORLD-SIZE] Could not resolve the original getopt_long_only; refusing to recurse.\n");
+        return -1;
+    }
+
+    return Size_OriginalGetoptLongOnly(argc, argv, optstring,
+                                       longopts, longindex);
 }
