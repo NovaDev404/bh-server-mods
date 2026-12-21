@@ -335,12 +335,78 @@ static bool TPT_CallNativeTeleport(id blockhead, uint64_t packedPosition) {
     return true;
 }
 
-static void TPT_SaveBlockheads(id world) {
-    if (!world) return;
+static bool TPT_SaveBlockheads(id dynamicWorld) {
+    if (!dynamicWorld) {
+        fprintf(stderr, "[TPReconnectTest] Cannot save Blockheads: DynamicWorld is null.\\n");
+        return false;
+    }
 
     SEL sel = sel_registerName("saveBlockheads");
-    Method method = class_getInstanceMethod(object_getClass(world), sel);
-    if (method) ((TPT_VoidIMP)method_getImplementation(method))(world, sel);
+    Method method = class_getInstanceMethod(object_getClass(dynamicWorld), sel);
+    if (!method) {
+        fprintf(stderr,
+                "[TPReconnectTest] DynamicWorld.saveBlockheads is unavailable on %s.\\n",
+                class_getName(object_getClass(dynamicWorld)));
+        return false;
+    }
+
+    const char *encoding = method_getTypeEncoding(method);
+    if (method_getNumberOfArguments(method) != 2 ||
+        !encoding || encoding[0] != 'v') {
+        fprintf(stderr,
+                "[TPReconnectTest] Unexpected saveBlockheads signature: %s.\\n",
+                encoding ? encoding : "unknown");
+        return false;
+    }
+
+    ((TPT_VoidIMP)method_getImplementation(method))(dynamicWorld, sel);
+    fprintf(stderr,
+            "[TPReconnectTest] Called DynamicWorld.saveBlockheads on %p.\\n",
+            dynamicWorld);
+    return true;
+}
+
+static bool TPT_SendNetUpdate(id dynamicWorld, id blockhead) {
+    if (!dynamicWorld || !blockhead) return false;
+
+    SEL sel = sel_registerName("sendNetDataIfNeededForObject:isCreation:");
+    Method method = class_getInstanceMethod(object_getClass(dynamicWorld), sel);
+    if (!method) {
+        fprintf(stderr,
+                "[TPReconnectTest] DynamicWorld.sendNetDataIfNeededForObject:isCreation: is unavailable.\\n");
+        return false;
+    }
+
+    char *returnType = method_copyReturnType(method);
+    char *objectType = method_copyArgumentType(method, 2);
+    char *creationType = method_copyArgumentType(method, 3);
+    const char *encoding = method_getTypeEncoding(method);
+    bool valid = method_getNumberOfArguments(method) == 4 &&
+                 returnType && returnType[0] == 'v' &&
+                 objectType && objectType[0] == '@' &&
+                 creationType &&
+                 (creationType[0] == 'C' || creationType[0] == 'c' ||
+                  creationType[0] == 'B');
+
+    fprintf(stderr,
+            "[TPReconnectTest] Network-send method encoding=%s valid=%d.\\n",
+            encoding ? encoding : "unknown", valid ? 1 : 0);
+
+    free(returnType);
+    free(objectType);
+    free(creationType);
+
+    if (!valid) return false;
+
+    typedef void (*TPT_SendNetDataIMP)(id, SEL, id, unsigned char);
+    ((TPT_SendNetDataIMP)method_getImplementation(method))(
+        dynamicWorld, sel, blockhead, 0
+    );
+
+    fprintf(stderr,
+            "[TPReconnectTest] Requested normal network update for Blockhead %p.\\n",
+            blockhead);
+    return true;
 }
 
 static bool TPT_DisconnectForReconnect(id server, id clientID) {
@@ -465,12 +531,15 @@ static void TPT_HandleCommand(id self, SEL command, id commandString, id clientI
             TPT_SendMessage(self,
                 "[TP Test] Native teleport rejected the destination; you were not moved.");
         } else {
-            TPT_SaveBlockheads(world);
-            char message[180];
+            bool netUpdated = TPT_SendNetUpdate(dynamicWorld, blockhead);
+            bool saved = TPT_SaveBlockheads(dynamicWorld);
+            char message[220];
             snprintf(message, sizeof(message),
-                     "[TP Test] Server position updated to %d, %d without disconnecting. Check your client.",
+                     "[TP Test] Position set to %d, %d. Network update: %s; save: %s. Check your client.",
                      (int32_t)(uint32_t)(spawnPosition & UINT64_C(0xffffffff)),
-                     (int32_t)(uint32_t)(spawnPosition >> 32));
+                     (int32_t)(uint32_t)(spawnPosition >> 32),
+                     netUpdated ? "sent" : "not sent",
+                     saved ? "saved" : "NOT SAVED");
             TPT_SendMessage(self, message);
         }
         TPT_DrainPool(pool);
@@ -491,11 +560,20 @@ static void TPT_HandleCommand(id self, SEL command, id commandString, id clientI
      * server command thread. Calling the disconnect method from a detached
      * pthread causes the server's network-send thread assertion to fire.
      */
-    TPT_SaveBlockheads(world);
+    bool netUpdated = TPT_SendNetUpdate(dynamicWorld, blockhead);
+    bool saved = TPT_SaveBlockheads(dynamicWorld);
     fprintf(stderr,
-            "[TPReconnectTest] Verified destination (%d, %d); scheduling disconnect.\n",
+            "[TPReconnectTest] Verified destination (%d, %d); network update=%d save=%d; scheduling disconnect.\\n",
             (int32_t)(uint32_t)(spawnPosition & UINT64_C(0xffffffff)),
-            (int32_t)(uint32_t)(spawnPosition >> 32));
+            (int32_t)(uint32_t)(spawnPosition >> 32),
+            netUpdated ? 1 : 0,
+            saved ? 1 : 0);
+    if (!saved) {
+        TPT_SendMessage(self,
+            "[TP Test] Native teleport succeeded, but DynamicWorld saving failed; no disconnect performed.");
+        TPT_DrainPool(pool);
+        return;
+    }
     if (!TPT_QueueReconnect(self, clientID, playerName)) {
         TPT_SendMessage(self,
             "[TP Test] Teleport succeeded and was saved, but the disconnect could not be scheduled.");
