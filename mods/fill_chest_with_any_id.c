@@ -27,7 +27,7 @@
 // --- IMP DEFINITIONS (GNUstep Compatibility) ---
 // Method signatures mapped to function pointers for strict typing
 typedef id (*CF_PlaceFunc)(id, SEL, id, id, long long, id, id, unsigned char, id, id, id);
-typedef id (*CF_CmdFunc)(id, SEL, id, id);
+typedef void (*CF_CmdFunc)(id, SEL, id, id);
 typedef void (*CF_ChatFunc)(id, SEL, id, BOOL, id);
 
 // Memory & Object Accessors
@@ -307,9 +307,9 @@ id Hook_CFill_Place(id self, SEL _cmd, id w, id dw, long long pos, id cache, id 
     return chestObj;
 }
 
-id Hook_CFill_Cmd(id self, SEL _cmd, id cmdStr, id client) {
+void Hook_CFill_Cmd(id self, SEL _cmd, id cmdStr, id client) {
     const char* raw = CFill_CStr(cmdStr);
-    if (!raw) return Real_CFill_Cmd(self, _cmd, cmdStr, client);
+    if (!raw) { Real_CFill_Cmd(self, _cmd, cmdStr, client); return; }
     
     // Capture Server Instance for later use in notifications
     g_ServerInstance = self;
@@ -337,7 +337,7 @@ id Hook_CFill_Cmd(id self, SEL _cmd, id cmdStr, id client) {
         }
         
         CFill_Drain(pool);
-        return nil;
+        return;
     }
     
     // --- COMMAND: /fill ---
@@ -356,7 +356,7 @@ id Hook_CFill_Cmd(id self, SEL _cmd, id cmdStr, id client) {
             g_Clone_Active = false;
             CFill_Msg(self, "[Fill] OFF.");
             CFill_Drain(pool);
-            return nil;
+            return;
         }
         
         // Parse args
@@ -393,10 +393,10 @@ id Hook_CFill_Cmd(id self, SEL _cmd, id cmdStr, id client) {
         CFill_Msg(self, msg);
         
         CFill_Drain(pool);
-        return nil;
+        return;
     }
     
-    return Real_CFill_Cmd(self, _cmd, cmdStr, client);
+    Real_CFill_Cmd(self, _cmd, cmdStr, client); return;
 }
 
 // --- INITIALIZATION ---
