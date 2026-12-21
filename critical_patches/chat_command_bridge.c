@@ -30,7 +30,11 @@ typedef id (*CCB_AllocIMP)(id, SEL);
 typedef void (*CCB_DrainIMP)(id, SEL);
 
 static CCB_ChatIMP CCB_RealChat = NULL;
+typedef void (*CCB_ConsoleIMP)(id, SEL, id);
+static CCB_ConsoleIMP CCB_RealConsole = NULL;
 static ptrdiff_t CCB_BHServerOffset = -1;
+static ptrdiff_t CCB_CommandLineGameControllerOffset = -1;
+static bool CCB_ConsoleHookInstalled = false;
 
 static id CCB_CreatePool(void) {
     Class poolClass = objc_getClass("NSAutoreleasePool");
@@ -164,6 +168,88 @@ static void CCB_DispatchPlayerCommand(id gameController, id messageDictionary) {
     CCB_DrainPool(pool);
 }
 
+/*
+ * stdin is delivered through CommandLineDelegate commandTyped:. Route slash
+ * commands straight through the current BHServer implementation so they enter
+ * the same complete chain of mod hooks as player commands. A nil issueClient
+ * identifies the server console and retains the server's owner permissions.
+ * Non-command input remains with the original delegate.
+ */
+static bool CCB_DispatchConsoleCommand(id consoleDelegate, id input) {
+    if (!consoleDelegate || !input ||
+        CCB_CommandLineGameControllerOffset < 0 ||
+        CCB_BHServerOffset < 0) {
+        return false;
+    }
+
+    id pool = CCB_CreatePool();
+    const char *raw = CCB_UTF8(input);
+    if (!raw || raw[0] != '/') {
+        CCB_DrainPool(pool);
+        return false;
+    }
+
+    size_t length = strnlen(raw, 513);
+    if (length == 0 || length > 512) {
+        CCB_DrainPool(pool);
+        return false;
+    }
+
+    /* Console input includes a trailing line terminator. */
+    while (length > 0 &&
+           (raw[length - 1] == '\n' || raw[length - 1] == '\r')) {
+        --length;
+    }
+    if (length == 0) {
+        CCB_DrainPool(pool);
+        return false;
+    }
+
+    char commandBuffer[513];
+    memcpy(commandBuffer, raw, length);
+    commandBuffer[length] = '\0';
+
+    id gameController = *(id *)((char *)consoleDelegate +
+                                CCB_CommandLineGameControllerOffset);
+    id server = gameController
+        ? *(id *)((char *)gameController + CCB_BHServerOffset)
+        : nil;
+    if (!server) {
+        CCB_DrainPool(pool);
+        return false;
+    }
+
+    Class serverClass = objc_getClass("BHServer");
+    SEL commandSel = sel_registerName("handleCommand:issueClient:");
+    Method commandMethod = serverClass
+        ? class_getInstanceMethod(serverClass, commandSel)
+        : NULL;
+    IMP commandImp = commandMethod
+        ? method_getImplementation(commandMethod)
+        : NULL;
+    id commandString = CCB_String(commandBuffer);
+
+    if (!commandImp || !commandString) {
+        CCB_DrainPool(pool);
+        return false;
+    }
+
+    /* Bypass any cached console forwarding IMP and enter the live hook chain. */
+    ((CCB_CommandIMP)commandImp)(server, commandSel, commandString, nil);
+    CCB_DrainPool(pool);
+    return true;
+}
+
+static void CCB_HookConsoleCommand(id self, SEL command, id input) {
+    if (CCB_DispatchConsoleCommand(self, input)) {
+        return; /* Already ran the mod and native command chain. */
+    }
+
+    if (CCB_RealConsole) {
+        CCB_RealConsole(self, command, input);
+    }
+}
+
 static void CCB_HookChat(id self, SEL command, id messageDictionary, CCB_BOOL displayNotification) {
     CCB_DispatchPlayerCommand(self, messageDictionary);
 
@@ -182,17 +268,28 @@ static void *CCB_InstallThread(void *unused) {
     Ivar serverIvar = gameControllerClass
         ? class_getInstanceVariable(gameControllerClass, "bhServer")
         : NULL;
+    Class commandLineClass = objc_getClass("CommandLineDelegate");
+    Ivar gameControllerIvar = commandLineClass
+        ? class_getInstanceVariable(commandLineClass, "gameController")
+        : NULL;
 
     if (serverIvar) CCB_BHServerOffset = ivar_getOffset(serverIvar);
+    if (gameControllerIvar) {
+        CCB_CommandLineGameControllerOffset = ivar_getOffset(gameControllerIvar);
+    }
 
     SEL chatSel = sel_registerName("chatMessageRecieved:displayNotification:");
     Method chatMethod = gameControllerClass
         ? class_getInstanceMethod(gameControllerClass, chatSel)
         : NULL;
+    SEL consoleSel = sel_registerName("commandTyped:");
+    Method consoleMethod = commandLineClass
+        ? class_getInstanceMethod(commandLineClass, consoleSel)
+        : NULL;
 
     if (!gameControllerClass || !serverClass || CCB_BHServerOffset < 0 || !chatMethod) {
         fprintf(stderr,
-                "[ChatCommandBridge] Could not install (GameController/BHServer chat metadata missing)\n");
+                "[ChatCommandBridge] Could not install player bridge (GameController/BHServer chat metadata missing)\n");
         return NULL;
     }
 
@@ -204,7 +301,24 @@ static void *CCB_InstallThread(void *unused) {
 
     method_setImplementation(chatMethod, (IMP)CCB_HookChat);
 
-    printf("[ChatCommandBridge] Installed: player chat -> BHServer command hooks\n");
+    if (commandLineClass && CCB_CommandLineGameControllerOffset >= 0 &&
+        consoleMethod) {
+        IMP currentConsole = method_getImplementation(consoleMethod);
+        if (currentConsole == (IMP)CCB_HookConsoleCommand) {
+            CCB_ConsoleHookInstalled = true;
+        } else if (currentConsole) {
+            CCB_RealConsole = (CCB_ConsoleIMP)method_setImplementation(
+                consoleMethod, (IMP)CCB_HookConsoleCommand);
+            CCB_ConsoleHookInstalled = CCB_RealConsole != NULL;
+        }
+    }
+
+    if (!CCB_ConsoleHookInstalled) {
+        fprintf(stderr,
+                "[ChatCommandBridge] Console command bridge unavailable (CommandLineDelegate metadata missing)\n");
+    }
+
+    printf("[ChatCommandBridge] Installed: player chat + console -> BHServer command hooks\n");
     fflush(stdout);
     return NULL;
 }
