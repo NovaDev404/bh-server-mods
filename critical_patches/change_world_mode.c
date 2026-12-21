@@ -1,12 +1,13 @@
 /*
  * Blockheads world-mode patch.
  *
- * The loadWorld ABI is verified against the reconstructed
- * CommandLineDelegate.h: credit is an int, not a floating-point value.
+ * ABI signatures are verified against the reconstructed
+ * CommandLineDelegate.h and World.h. In particular, loadWorld's credit
+ * parameter is an int. World.customRules is a C struct, so this patch never
+ * treats it as an Objective-C object or writes to it after construction.
  *
- * World.customRules is a C struct. Only customRulesDict (an object ivar) and
- * expertMode (a BOOL ivar) are modified; the struct is rebuilt by the game's
- * customRulesChanged implementation.
+ * Instead, VANILLA and EXPERT modes are applied to the arguments passed into
+ * World's initializer, allowing the game to build a consistent rules struct.
  */
 
 #define _GNU_SOURCE
@@ -26,63 +27,15 @@
 typedef void (*Mode_LoadWorldIMP)(id, SEL, id, id, id,
                                   int, int, int, int,
                                   id, id, id, BOOL, BOOL);
-typedef BOOL (*Mode_LoadGameIMP)(id, SEL);
-typedef void (*Mode_RulesChangedIMP)(id, SEL);
+typedef id (*Mode_InitWorldIMP)(id, SEL,
+                                id, id, id, id, id, id, id, id, id,
+                                int, int, id, BOOL);
 
 static Mode_LoadWorldIMP Mode_OriginalLoadWorld = NULL;
-static Mode_LoadGameIMP Mode_OriginalLoadGame = NULL;
-static Mode_RulesChangedIMP Mode_OriginalRulesChanged = NULL;
+static Mode_InitWorldIMP Mode_OriginalInitWorld = NULL;
 
 static bool Mode_CommandHookInstalled = false;
 static bool Mode_WorldHookInstalled = false;
-
-static bool Mode_ClearObjectIvar(id object, const char *name) {
-    if (!object || !name) return false;
-
-    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
-    if (!ivar) return false;
-
-    const char *encoding = ivar_getTypeEncoding(ivar);
-    if (!encoding || encoding[0] != '@') {
-        fprintf(stderr,
-                "[MODE-MGR] Refusing to clear '%s': ivar is not an Objective-C object.\n",
-                name);
-        return false;
-    }
-
-    object_setIvar(object, ivar, nil);
-    return true;
-}
-
-static bool Mode_SetBoolIvar(id object, const char *name, BOOL value) {
-    if (!object || !name || sizeof(BOOL) != 1U) return false;
-
-    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
-    if (!ivar) return false;
-
-    const char *encoding = ivar_getTypeEncoding(ivar);
-    if (!encoding ||
-        (encoding[0] != 'C' && encoding[0] != 'c' && encoding[0] != 'B')) {
-        fprintf(stderr,
-                "[MODE-MGR] Refusing to write '%s': ivar is not a one-byte BOOL.\n",
-                name);
-        return false;
-    }
-
-    ptrdiff_t offset = ivar_getOffset(ivar);
-    if (offset < 0) return false;
-
-    memcpy((char *)object + offset, &value, sizeof(value));
-    return true;
-}
-
-static bool Mode_RecalculateRules(id world) {
-    if (!world || !Mode_OriginalRulesChanged) return false;
-
-    Mode_OriginalRulesChanged(
-        world, sel_registerName("customRulesChanged"));
-    return true;
-}
 
 static void Mode_HookLoadWorld(id self, SEL command,
                                id saveDict, id saveID, id port,
@@ -91,7 +44,8 @@ static void Mode_HookLoadWorld(id self, SEL command,
                                id cloudSalt, id ownerName, id privacy,
                                BOOL convertToCustomRules, BOOL noExit) {
     if (!Mode_OriginalLoadWorld) {
-        fprintf(stderr, "[MODE-MGR] Original loadWorld implementation unavailable.\n");
+        fprintf(stderr,
+                "[MODE-MGR] Original loadWorld implementation unavailable.\n");
         return;
     }
 
@@ -111,50 +65,41 @@ static void Mode_HookLoadWorld(id self, SEL command,
                            cloudSalt, ownerName, privacy, finalConvert, noExit);
 }
 
-static BOOL Mode_HookLoadGame(id self, SEL command) {
-    if (!Mode_OriginalLoadGame) {
-        fprintf(stderr, "[MODE-MGR] Original loadGame implementation unavailable.\n");
-        return NO;
+static id Mode_HookInitWorld(id self, SEL command,
+                             id windowInfo, id cache, id delegate,
+                             id saveID, id name, id client, id server,
+                             id multiplayerWorldData, id serverHostData,
+                             int saveDelay, int worldWidthMacro,
+                             id customRules, BOOL expertMode) {
+    if (!Mode_OriginalInitWorld) {
+        fprintf(stderr,
+                "[MODE-MGR] Original World initializer unavailable.\n");
+        return nil;
     }
-
-    BOOL result = Mode_OriginalLoadGame(self, command);
-    if (!result) return result;
 
     const char *mode = getenv("BH_MODE");
-    if (!mode) return result;
+    id rulesToPass = customRules;
+    BOOL expertModeToPass = expertMode;
 
-    if (strcmp(mode, "VANILLA") == 0) {
+    if (mode && strcmp(mode, "VANILLA") == 0) {
         /*
-         * customRules is a value-type struct (see GameConstants.h), not an id.
-         * Clearing it with object_setIvar would corrupt the World instance.
-         * The game's customRulesChanged method reconstructs it from the
-         * dictionary and expertMode state after these object/BOOL ivars change.
+         * World.customRules is a value-type struct. Supplying a nil rules
+         * dictionary and NO here lets the game's initializer construct its
+         * normal default CustomRules value without unsafe post-init writes.
          */
-        bool dictionaryCleared =
-            Mode_ClearObjectIvar(self, "customRulesDict");
-        bool expertModeCleared =
-            Mode_SetBoolIvar(self, "expertMode", NO);
-
-        if (dictionaryCleared && expertModeCleared &&
-            Mode_RecalculateRules(self)) {
-            fprintf(stderr,
-                    "[MODE-MGR] World switched to vanilla rules and recalculated.\n");
-        } else {
-            fprintf(stderr,
-                    "[MODE-MGR] Vanilla mode was only partially applied; required ivar or method was unavailable.\n");
-        }
-    } else if (strcmp(mode, "EXPERT") == 0) {
-        if (Mode_SetBoolIvar(self, "expertMode", YES) &&
-            Mode_RecalculateRules(self)) {
-            fprintf(stderr,
-                    "[MODE-MGR] Expert mode enabled and rules recalculated.\n");
-        } else {
-            fprintf(stderr,
-                    "[MODE-MGR] Expert mode could not be fully applied.\n");
-        }
+        rulesToPass = nil;
+        expertModeToPass = NO;
+        fprintf(stderr,
+                "[MODE-MGR] Initialising with default vanilla rules.\n");
+    } else if (mode && strcmp(mode, "EXPERT") == 0) {
+        expertModeToPass = YES;
+        fprintf(stderr, "[MODE-MGR] Initialising with expert mode enabled.\n");
     }
 
-    return result;
+    return Mode_OriginalInitWorld(
+        self, command, windowInfo, cache, delegate, saveID, name, client,
+        server, multiplayerWorldData, serverHostData, saveDelay,
+        worldWidthMacro, rulesToPass, expertModeToPass);
 }
 
 static bool Mode_InstallCommandHook(void) {
@@ -181,36 +126,27 @@ static bool Mode_InstallCommandHook(void) {
     return true;
 }
 
-static bool Mode_InstallWorldHook(void) {
+static bool Mode_InstallWorldInitHook(void) {
     Class worldClass = objc_getClass("World");
     if (!worldClass) return false;
 
-    SEL loadSelector = sel_registerName("loadGame");
-    SEL rulesSelector = sel_registerName("customRulesChanged");
-    Method loadMethod = class_getInstanceMethod(worldClass, loadSelector);
-    Method rulesMethod = class_getInstanceMethod(worldClass, rulesSelector);
+    SEL selector = sel_registerName(
+        "initWithWindowInfo:cache:delegate:saveID:name:client:server:"
+        "multiplayerWorldData:serverHostData:saveDelay:worldWidthMacro:"
+        "customRules:expertMode:");
+    Method method = class_getInstanceMethod(worldClass, selector);
+    if (!method || method_getNumberOfArguments(method) != 15U) return false;
 
-    if (!loadMethod || !rulesMethod ||
-        method_getNumberOfArguments(loadMethod) != 2U ||
-        method_getNumberOfArguments(rulesMethod) != 2U) {
-        return false;
+    IMP current = method_getImplementation(method);
+    if (!current) return false;
+    if (current == (IMP)Mode_HookInitWorld) {
+        return Mode_OriginalInitWorld != NULL;
     }
 
-    IMP currentLoad = method_getImplementation(loadMethod);
-    IMP currentRules = method_getImplementation(rulesMethod);
-    if (!currentLoad || !currentRules) return false;
+    IMP previous = method_setImplementation(method, (IMP)Mode_HookInitWorld);
+    if (!previous) return false;
 
-    if (currentLoad == (IMP)Mode_HookLoadGame) {
-        return Mode_OriginalLoadGame != NULL &&
-               Mode_OriginalRulesChanged != NULL;
-    }
-
-    IMP previousLoad =
-        method_setImplementation(loadMethod, (IMP)Mode_HookLoadGame);
-    if (!previousLoad) return false;
-
-    Mode_OriginalLoadGame = (Mode_LoadGameIMP)previousLoad;
-    Mode_OriginalRulesChanged = (Mode_RulesChangedIMP)currentRules;
+    Mode_OriginalInitWorld = (Mode_InitWorldIMP)previous;
     return true;
 }
 
@@ -229,7 +165,7 @@ static void *Mode_InstallThread(void *argument) {
             Mode_CommandHookInstalled = Mode_InstallCommandHook();
 
         if (!Mode_WorldHookInstalled)
-            Mode_WorldHookInstalled = Mode_InstallWorldHook();
+            Mode_WorldHookInstalled = Mode_InstallWorldInitHook();
 
         if (Mode_CommandHookInstalled && Mode_WorldHookInstalled) break;
         nanosleep(&retryDelay, NULL);
@@ -237,7 +173,7 @@ static void *Mode_InstallThread(void *argument) {
 
     fprintf(stderr, "[MODE-MGR] loadWorld hook: %s\n",
             Mode_CommandHookInstalled ? "ACTIVE" : "UNAVAILABLE");
-    fprintf(stderr, "[MODE-MGR] loadGame/customRulesChanged hooks: %s\n",
+    fprintf(stderr, "[MODE-MGR] World initializer hook: %s\n",
             Mode_WorldHookInstalled ? "ACTIVE" : "UNAVAILABLE");
     return NULL;
 }
@@ -254,7 +190,8 @@ static void Mode_Entry(void) {
 
     result = pthread_detach(thread);
     if (result != 0) {
-        fprintf(stderr, "[MODE-MGR] Warning: could not detach installer thread: %d\n",
+        fprintf(stderr,
+                "[MODE-MGR] Warning: could not detach installer thread: %d\n",
                 result);
     }
 }
