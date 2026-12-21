@@ -3,8 +3,8 @@
  *
  * Test commands:
  *   /tp noReconnect  Calls Blockhead.teleportToPos: without disconnecting.
- *   /tp reconnect    Waits five seconds, disconnects the player, then calls
- *                    Blockhead.teleportToPos: and writes the saved pos.
+ *   /tp reconnect    Calls Blockhead.teleportToPos:, saves the world, then
+ *                    disconnects the player five seconds later.
  *
  * Both commands teleport the sender's active Blockhead to World.startPortalPos.
  * This is intentionally a separate test module. The main teleportation mod
@@ -39,7 +39,7 @@ typedef unsigned long (*TPT_CountIMP)(id, SEL);
 typedef id (*TPT_ObjectAtIndexIMP)(id, SEL, unsigned long);
 typedef unsigned char (*TPT_BoolArgIMP)(id, SEL, id);
 typedef void (*TPT_VoidObjectIMP)(id, SEL, id);
-typedef void (*TPT_TeleportIMP)(id, SEL, TPT_IntPair);
+typedef unsigned char (*TPT_TeleportIMP)(id, SEL, TPT_IntPair);
 typedef long (*TPT_CompareIMP)(id, SEL, id);
 typedef void (*TPT_VoidIMP)(id, SEL);
 typedef id (*TPT_StringFactoryIMP)(id, SEL, const char *);
@@ -50,10 +50,7 @@ typedef void (*TPT_DrainIMP)(id, SEL);
 
 typedef struct {
     id server;
-    id world;
-    id blockhead;
     id clientID;
-    uint64_t spawnPosition;
     char playerName[128];
 } TPT_PendingReconnect;
 
@@ -108,15 +105,6 @@ static id TPT_ObjectIvar(id object, const char *name) {
     id value = nil;
     memcpy(&value, (char *)object + ivar_getOffset(ivar), sizeof(value));
     return value;
-}
-
-static bool TPT_SetPositionIvar(id blockhead, uint64_t position) {
-    if (!blockhead) return false;
-    Ivar ivar = class_getInstanceVariable(object_getClass(blockhead), "pos");
-    if (!ivar) return false;
-
-    memcpy((char *)blockhead + ivar_getOffset(ivar), &position, sizeof(position));
-    return true;
 }
 
 static bool TPT_StringEquals(id left, id right) {
@@ -301,18 +289,30 @@ static bool TPT_CallNativeTeleport(id blockhead, uint64_t packedPosition) {
     if (!imp) return false;
 
     /*
-     * The game represents tile positions as IntPair { int x; int y; }.
-     * Pass the native structure type rather than relying on a packed integer
-     * having an identical calling convention.
+     * The binary's method encoding uses a one-byte BOOL return and an
+     * eight-byte IntPair argument: C24@0:8{?=ii}16.
      */
     TPT_IntPair position = {
         (int32_t)(uint32_t)(packedPosition & UINT64_C(0xffffffff)),
         (int32_t)(uint32_t)(packedPosition >> 32)
     };
 
-    fprintf(stderr, "[TPReconnectTest] Calling teleportToPos: (%d, %d).\n",
+    const char *encoding = method_getTypeEncoding(method);
+    fprintf(stderr,
+            "[TPReconnectTest] Calling teleportToPos: (%d, %d), encoding=%s.\n",
+            position.x, position.y, encoding ? encoding : "unknown");
+
+    unsigned char success = ((TPT_TeleportIMP)imp)(blockhead, sel, position);
+    if (!success) {
+        fprintf(stderr,
+                "[TPReconnectTest] Native teleport rejected destination (%d, %d).\n",
+                position.x, position.y);
+        return false;
+    }
+
+    fprintf(stderr,
+            "[TPReconnectTest] Native teleport succeeded at (%d, %d).\n",
             position.x, position.y);
-    ((TPT_TeleportIMP)imp)(blockhead, sel, position);
     return true;
 }
 
@@ -344,59 +344,43 @@ static void *TPT_RunReconnect(void *opaque) {
 
     if (!TPT_IsConnected(pending->server, pending->clientID)) {
         TPT_SendMessage(pending->server,
-            "[TP Test] Player disconnected before the reconnect test; cancelled.");
+            "[TP Test] Player disconnected before the scheduled reconnect test.");
     } else if (!TPT_DisconnectForReconnect(pending->server, pending->clientID)) {
         TPT_SendMessage(pending->server,
-            "[TP Test] Native disconnect method unavailable; test cancelled.");
-    } else if (!TPT_CallNativeTeleport(pending->blockhead, pending->spawnPosition)) {
-        TPT_SendMessage(pending->server,
-            "[TP Test] Blockhead.teleportToPos: was unavailable.");
+            "[TP Test] Native disconnect method unavailable; player was teleported and saved but remains connected.");
     } else {
-        /*
-         * Match the saved-position part of the production reconnect approach.
-         * The noReconnect test deliberately does NOT write this ivar directly.
-         */
-        (void)TPT_SetPositionIvar(pending->blockhead, pending->spawnPosition);
-        TPT_SaveBlockheads(pending->world);
-
-        TPT_SendMessage(pending->server,
-            "[TP Test] Reconnect test applied. Rejoin at the starting portal.");
+        char message[220];
+        snprintf(message, sizeof(message),
+                 "[TP Test] Disconnected %s. Rejoin at the starting portal.",
+                 pending->playerName);
+        TPT_SendMessage(pending->server, message);
     }
 
     TPT_Release(pending->clientID);
-    TPT_Release(pending->blockhead);
-    TPT_Release(pending->world);
     TPT_Release(pending->server);
     free(pending);
     TPT_DrainPool(pool);
     return NULL;
 }
 
-static bool TPT_QueueReconnect(id server, id world, id blockhead, id clientID,
-                               uint64_t spawnPosition, const char *playerName) {
-    if (!server || !world || !blockhead || !clientID) return false;
+static bool TPT_QueueReconnect(id server, id clientID,
+                               const char *playerName) {
+    if (!server || !clientID) return false;
 
     TPT_PendingReconnect *pending = calloc(1, sizeof(*pending));
     if (!pending) return false;
 
     pending->server = server;
-    pending->world = world;
-    pending->blockhead = blockhead;
     pending->clientID = clientID;
-    pending->spawnPosition = spawnPosition;
     snprintf(pending->playerName, sizeof(pending->playerName), "%s",
              playerName && *playerName ? playerName : "Player");
 
     TPT_Retain(pending->server);
-    TPT_Retain(pending->world);
-    TPT_Retain(pending->blockhead);
     TPT_Retain(pending->clientID);
 
     pthread_t thread;
     if (pthread_create(&thread, NULL, TPT_RunReconnect, pending) != 0) {
         TPT_Release(pending->clientID);
-        TPT_Release(pending->blockhead);
-        TPT_Release(pending->world);
         TPT_Release(pending->server);
         free(pending);
         return false;
@@ -406,7 +390,7 @@ static bool TPT_QueueReconnect(id server, id world, id blockhead, id clientID,
 
     char message[220];
     snprintf(message, sizeof(message),
-             "[TP Test] Reconnect test for %s in 5 seconds. You will be disconnected; rejoin to test the saved spawn position.",
+             "[TP Test] Teleported and saved %s. Disconnecting in 5 seconds; rejoin at spawn.",
              pending->playerName);
     TPT_SendMessage(server, message);
     return true;
@@ -451,20 +435,22 @@ static void TPT_HandleCommand(id self, SEL command, id commandString, id clientI
     id blockhead = TPT_FindActiveBlockhead(dynamicWorld, clientID);
 
     /*
-     * The server's client IDs and Blockhead client IDs are not guaranteed to
-     * have identical representations for every player/session. Match the
-     * established mob-spawner/teleportation behaviour and fall back to alias.
+     * Client IDs and Blockhead client IDs may have different representations.
+     * Fall back to the sender's resolved player name.
      */
     if (!blockhead && aliasObject) {
         const char *alias = TPT_UTF8(aliasObject);
         if (alias && *alias) {
-            fprintf(stderr, "[TPReconnectTest] Client-ID lookup missed; trying player name '%s'.\n", alias);
+            fprintf(stderr,
+                    "[TPReconnectTest] Client-ID lookup missed; trying player name '%s'.\n",
+                    alias);
             blockhead = TPT_FindBlockheadByName(dynamicWorld, alias);
         }
     }
 
     if (!blockhead) {
-        fprintf(stderr, "[TPReconnectTest] Could not resolve sender Blockhead from client ID.\n");
+        fprintf(stderr,
+                "[TPReconnectTest] Could not resolve sender Blockhead from client ID.\n");
         TPT_SendMessage(self, "[TP Test] Could not find your active Blockhead.");
         TPT_DrainPool(pool);
         return;
@@ -487,11 +473,12 @@ static void TPT_HandleCommand(id self, SEL command, id commandString, id clientI
         fprintf(stderr, "[TPReconnectTest] Running no-reconnect test for %s.\n",
                 playerName && *playerName ? playerName : "unknown player");
         if (!TPT_CallNativeTeleport(blockhead, spawnPosition)) {
-            TPT_SendMessage(self, "[TP Test] Blockhead.teleportToPos: was unavailable.");
+            TPT_SendMessage(self,
+                "[TP Test] Native teleport rejected the destination; you were not moved.");
         } else {
             TPT_SaveBlockheads(world);
             TPT_SendMessage(self,
-                "[TP Test] Called Blockhead.teleportToPos: without disconnecting. Check whether your client moved.");
+                "[TP Test] Native teleport succeeded without disconnecting. Check whether your client moved.");
         }
         TPT_DrainPool(pool);
         return;
@@ -499,9 +486,21 @@ static void TPT_HandleCommand(id self, SEL command, id commandString, id clientI
 
     fprintf(stderr, "[TPReconnectTest] Running reconnect test for %s.\n",
             playerName && *playerName ? playerName : "unknown player");
-    if (!TPT_QueueReconnect(self, world, blockhead, clientID,
-                            spawnPosition, playerName)) {
-        TPT_SendMessage(self, "[TP Test] Could not start the reconnect test.");
+    if (!TPT_CallNativeTeleport(blockhead, spawnPosition)) {
+        TPT_SendMessage(self,
+            "[TP Test] Native teleport rejected the destination; no disconnect scheduled.");
+        TPT_DrainPool(pool);
+        return;
+    }
+
+    /*
+     * Run the native position change on the command/server thread. The
+     * background thread only waits and requests the later disconnect.
+     */
+    TPT_SaveBlockheads(world);
+    if (!TPT_QueueReconnect(self, clientID, playerName)) {
+        TPT_SendMessage(self,
+            "[TP Test] Teleport succeeded and was saved, but the disconnect could not be scheduled.");
     }
 
     TPT_DrainPool(pool);
