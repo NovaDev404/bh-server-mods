@@ -29,7 +29,7 @@ typedef struct { int x; int y; } IntPair;
 typedef void (*TREE_FillFunc)(id, SEL, void*, IntPair, int, uint16_t, uint16_t, id, id, id, id);
 
 // handleCommand...
-typedef id (*TREE_CmdFunc)(id, SEL, id, id);
+typedef void (*TREE_CmdFunc)(id, SEL, id, id);
 
 // sendChatMessage...
 typedef void (*TREE_ChatFunc)(id, SEL, id, BOOL, id);
@@ -165,9 +165,9 @@ void Hook_TREE_Fill(id self, SEL _cmd, void* tilePtr, IntPair pos, int type, uin
     }
 }
 
-id Hook_TREE_Cmd(id self, SEL _cmd, id cmdStr, id client) {
+void Hook_TREE_Cmd(id self, SEL _cmd, id cmdStr, id client) {
     const char* raw = TREE_CStr(cmdStr);
-    if (!raw) return Real_TREE_Cmd(self, _cmd, cmdStr, client);
+    if (!raw) { Real_TREE_Cmd(self, _cmd, cmdStr, client); return; }
     
     if (strncmp(raw, "/tree", 5) == 0) {
         id pool = TREE_Pool();
@@ -184,14 +184,14 @@ id Hook_TREE_Cmd(id self, SEL _cmd, id cmdStr, id client) {
                 TREE_Msg(self, "[Usage] /tree <type> (e.g. apple, diamond)");
             }
             TREE_Drain(pool);
-            return nil;
+            return;
         }
         
         if (strcasecmp(arg, "off") == 0) {
             g_TREE_Active = false;
             TREE_Msg(self, "[Tree] OFF.");
             TREE_Drain(pool);
-            return nil;
+            return;
         }
         
         g_TREE_Active = true;
@@ -221,7 +221,7 @@ id Hook_TREE_Cmd(id self, SEL _cmd, id cmdStr, id client) {
                 g_TREE_Active = false;
                 TREE_Msg(self, "[Tree] Unknown Type.");
                 TREE_Drain(pool);
-                return nil;
+                return;
             }
         }
         
@@ -230,10 +230,10 @@ id Hook_TREE_Cmd(id self, SEL _cmd, id cmdStr, id client) {
         TREE_Msg(self, msg);
         
         TREE_Drain(pool);
-        return nil;
+        return;
     }
     
-    return Real_TREE_Cmd(self, _cmd, cmdStr, client);
+    Real_TREE_Cmd(self, _cmd, cmdStr, client); return;
 }
 
 // --- INIT ---
