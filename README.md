@@ -1,8 +1,7 @@
-## Final announcement 2026:
-Support for this repository and all its mods has ended and will no longer receive updates.
+## This repo is now maintained by NovaDev404
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/noxthewildshadow/The-Blockheads-Server-BETA/main/scc.png" width="700">
+  <img src="https://raw.githubusercontent.com/novadev404/bh-server-patches/main/scc.png" width="700">
 </p>
 
 ## Introduction
