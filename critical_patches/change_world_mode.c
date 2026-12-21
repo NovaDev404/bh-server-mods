@@ -1,175 +1,260 @@
-// MADE: BY FER THE WILD SHADOW (NO ONE MADE THIS POSSIBLE EARLIER)
+/*
+ * Blockheads world-mode patch.
+ *
+ * The loadWorld ABI is verified against the reconstructed
+ * CommandLineDelegate.h: credit is an int, not a floating-point value.
+ *
+ * World.customRules is a C struct. Only customRulesDict (an object ivar) and
+ * expertMode (a BOOL ivar) are modified; the struct is rebuilt by the game's
+ * customRulesChanged implementation.
+ */
 
 #define _GNU_SOURCE
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
 #include <string.h>
 #include <unistd.h>
 #include <pthread.h>
-#include <dlfcn.h>
 #include <objc/runtime.h>
-#include <stddef.h>
+#include <objc/message.h>
 
-// --- TYPEDEFS ---
-typedef void (*LoadWorld_PTR)(id, SEL, id, id, id, int, int, int, int, id, id, id, BOOL, BOOL);
-typedef BOOL (*LoadGame_PTR)(id, SEL);
-typedef void (*RulesChanged_PTR)(id, SEL);
+#define MODE_RETRY_ATTEMPTS 2000U
+#define MODE_RETRY_NS       10000000L
 
-// --- VARIABLES GLOBALES ---
-static LoadWorld_PTR original_LoadWorld = NULL;
-static LoadGame_PTR original_LoadGame = NULL;
-static RulesChanged_PTR original_RulesChanged = NULL;
+typedef void (*Mode_LoadWorldIMP)(id, SEL, id, id, id,
+                                  int, int, int, int,
+                                  id, id, id, BOOL, BOOL);
+typedef BOOL (*Mode_LoadGameIMP)(id, SEL);
+typedef void (*Mode_RulesChangedIMP)(id, SEL);
 
-static bool hook_cmd_installed = false;
-static bool hook_world_installed = false;
+static Mode_LoadWorldIMP Mode_OriginalLoadWorld = NULL;
+static Mode_LoadGameIMP Mode_OriginalLoadGame = NULL;
+static Mode_RulesChangedIMP Mode_OriginalRulesChanged = NULL;
 
-// --- HERRAMIENTAS DE MEMORIA (LOBOTOMÍA) ---
+static bool Mode_CommandHookInstalled = false;
+static bool Mode_WorldHookInstalled = false;
 
-// Pone una variable de objeto en nil (Borrar reglas)
-void nuke_ivar(id object, const char* ivarName) {
-    if (!object) return;
-    Ivar ivar = class_getInstanceVariable(object_getClass(object), ivarName);
-    if (ivar) {
-        object_setIvar(object, ivar, nil);
-        printf("[MODE-MGR] Variable '%s' eliminada de RAM (nil).\n", ivarName);
+static bool Mode_ClearObjectIvar(id object, const char *name) {
+    if (!object || !name) return false;
+
+    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+    if (!ivar) return false;
+
+    const char *encoding = ivar_getTypeEncoding(ivar);
+    if (!encoding || encoding[0] != '@') {
+        fprintf(stderr,
+                "[MODE-MGR] Refusing to clear '%s': ivar is not an Objective-C object.\n",
+                name);
+        return false;
     }
+
+    object_setIvar(object, ivar, nil);
+    return true;
 }
 
-// Fuerza un valor booleano en memoria (YES/NO)
-void set_bool_ivar(id object, const char* ivarName, BOOL value) {
-    if (!object) return;
-    Ivar ivar = class_getInstanceVariable(object_getClass(object), ivarName);
-    if (ivar) {
-        ptrdiff_t offset = ivar_getOffset(ivar);
-        unsigned char* ptr = (unsigned char*)((char*)object + offset);
-        *ptr = value ? 1 : 0;
-        printf("[MODE-MGR] Variable '%s' forzada a %s en RAM.\n", ivarName, value ? "YES" : "NO");
+static bool Mode_SetBoolIvar(id object, const char *name, BOOL value) {
+    if (!object || !name || sizeof(BOOL) != 1U) return false;
+
+    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+    if (!ivar) return false;
+
+    const char *encoding = ivar_getTypeEncoding(ivar);
+    if (!encoding ||
+        (encoding[0] != 'C' && encoding[0] != 'c' && encoding[0] != 'B')) {
+        fprintf(stderr,
+                "[MODE-MGR] Refusing to write '%s': ivar is not a one-byte BOOL.\n",
+                name);
+        return false;
     }
+
+    ptrdiff_t offset = ivar_getOffset(ivar);
+    if (offset < 0) return false;
+
+    memcpy((char *)object + offset, &value, sizeof(value));
+    return true;
 }
 
-// --- HOOK 1: COMMAND LINE DELEGATE (Argumentos de Entrada) ---
-// Este hook intercepta la orden de cargar y manipula los argumentos iniciales
-void hooked_LoadWorld(id self, SEL _cmd, id saveDict, id saveID, id port, int maxP, int delay, int width, int credit, id salt, id owner, id privacy, BOOL convert, BOOL noExit) {
-    
-    char* mode_env = getenv("BH_MODE");
-    printf("\n[MODE-MGR] LoadWorld interceptado. Modo solicitado: %s\n", mode_env ? mode_env : "NORMAL");
+static bool Mode_RecalculateRules(id world) {
+    if (!world || !Mode_OriginalRulesChanged) return false;
 
-    BOOL finalConvert = convert;
-    BOOL isVanillaTarget = false;
-
-    // Lógica de Manipulación de Argumentos
-    if (mode_env) {
-        if (strcmp(mode_env, "CUSTOM") == 0) {
-            printf("[MODE-MGR] Forzando conversión a Custom Rules...\n");
-            finalConvert = YES; // Esto le dice al juego que genere reglas nuevas
-        }
-        else if (strcmp(mode_env, "VANILLA") == 0) {
-            printf("[MODE-MGR] Preparando carga Vanilla...\n");
-            finalConvert = NO; 
-            isVanillaTarget = true;
-        }
-    }
-
-    // Llamamos al original. 
-    // Nota: No manipulamos saveDict aquí porque aprendimos que la DB lo sobreescribe.
-    // Dejamos que eso lo maneje el Hook 2 (Lobotomía).
-    original_LoadWorld(self, _cmd, saveDict, saveID, port, maxP, delay, width, credit, salt, owner, privacy, finalConvert, noExit);
+    Mode_OriginalRulesChanged(
+        world, sel_registerName("customRulesChanged"));
+    return true;
 }
 
-// --- HOOK 2: WORLD LOAD GAME (Lobotomía Post-Carga) ---
-// Se ejecuta DESPUÉS de que el juego lee la base de datos. Aquí es donde reescribimos la realidad.
-BOOL hooked_LoadGame(id self, SEL _cmd) {
-    char* mode_env = getenv("BH_MODE");
-    
-    // 1. Dejar que cargue normalmente (leyendo la DB sucia)
-    BOOL result = NO;
-    if (original_LoadGame) {
-        result = original_LoadGame(self, _cmd);
+static void Mode_HookLoadWorld(id self, SEL command,
+                               id saveDict, id saveID, id port,
+                               int maxPlayers, int saveDelay,
+                               int worldWidthMacro, int credit,
+                               id cloudSalt, id ownerName, id privacy,
+                               BOOL convertToCustomRules, BOOL noExit) {
+    if (!Mode_OriginalLoadWorld) {
+        fprintf(stderr, "[MODE-MGR] Original loadWorld implementation unavailable.\n");
+        return;
     }
 
-    if (result && mode_env) {
-        printf("[MODE-MGR] Carga de DB terminada. Aplicando parches de memoria para modo: %s\n", mode_env);
+    const char *mode = getenv("BH_MODE");
+    BOOL finalConvert = convertToCustomRules;
 
-        if (strcmp(mode_env, "VANILLA") == 0) {
-            // === LA LOBOTOMÍA ===
-            // Borramos cualquier regla que se haya cargado de la DB
-            nuke_ivar(self, "customRulesDict");
-            nuke_ivar(self, "customRules"); 
-            set_bool_ivar(self, "expertMode", NO);
-            
-            // Forzamos al motor a actualizarse
-            if (original_RulesChanged) {
-                printf("[MODE-MGR] Ejecutando customRulesChanged para purificar físicas...\n");
-                original_RulesChanged(self, sel_registerName("customRulesChanged"));
-            }
-            printf("[MODE-MGR] >>> MUNDO FORZADO A VANILLA (RAM LIMPIA) <<<\n");
+    if (mode && strcmp(mode, "CUSTOM") == 0) {
+        finalConvert = YES;
+        fprintf(stderr, "[MODE-MGR] Requesting custom-rules conversion.\n");
+    } else if (mode && strcmp(mode, "VANILLA") == 0) {
+        finalConvert = NO;
+        fprintf(stderr, "[MODE-MGR] Requesting vanilla world mode.\n");
+    }
+
+    Mode_OriginalLoadWorld(self, command, saveDict, saveID, port,
+                           maxPlayers, saveDelay, worldWidthMacro, credit,
+                           cloudSalt, ownerName, privacy, finalConvert, noExit);
+}
+
+static BOOL Mode_HookLoadGame(id self, SEL command) {
+    if (!Mode_OriginalLoadGame) {
+        fprintf(stderr, "[MODE-MGR] Original loadGame implementation unavailable.\n");
+        return NO;
+    }
+
+    BOOL result = Mode_OriginalLoadGame(self, command);
+    if (!result) return result;
+
+    const char *mode = getenv("BH_MODE");
+    if (!mode) return result;
+
+    if (strcmp(mode, "VANILLA") == 0) {
+        /*
+         * customRules is a value-type struct (see GameConstants.h), not an id.
+         * Clearing it with object_setIvar would corrupt the World instance.
+         * The game's customRulesChanged method reconstructs it from the
+         * dictionary and expertMode state after these object/BOOL ivars change.
+         */
+        bool dictionaryCleared =
+            Mode_ClearObjectIvar(self, "customRulesDict");
+        bool expertModeCleared =
+            Mode_SetBoolIvar(self, "expertMode", NO);
+
+        if (dictionaryCleared && expertModeCleared &&
+            Mode_RecalculateRules(self)) {
+            fprintf(stderr,
+                    "[MODE-MGR] World switched to vanilla rules and recalculated.\n");
+        } else {
+            fprintf(stderr,
+                    "[MODE-MGR] Vanilla mode was only partially applied; required ivar or method was unavailable.\n");
         }
-        else if (strcmp(mode_env, "EXPERT") == 0) {
-            // Forzamos modo experto en memoria (por si la DB decía que no)
-            set_bool_ivar(self, "expertMode", YES);
-            printf("[MODE-MGR] >>> MUNDO FORZADO A EXPERT MODE <<<\n");
+    } else if (strcmp(mode, "EXPERT") == 0) {
+        if (Mode_SetBoolIvar(self, "expertMode", YES) &&
+            Mode_RecalculateRules(self)) {
+            fprintf(stderr,
+                    "[MODE-MGR] Expert mode enabled and rules recalculated.\n");
+        } else {
+            fprintf(stderr,
+                    "[MODE-MGR] Expert mode could not be fully applied.\n");
         }
-        // Para CUSTOM no hacemos nada aquí, ya que el Hook 1 forzó la conversión.
     }
 
     return result;
 }
 
-// --- INSTALADOR ---
-void* install_thread(void* arg) {
-    int attempts = 0;
-    while ((!hook_cmd_installed || !hook_world_installed) && attempts < 2000) {
-        
-        // 1. Hookear CommandLineDelegate (Para CUSTOM/Init)
-        if (!hook_cmd_installed) {
-            Class cmdClass = objc_getClass("CommandLineDelegate");
-            if (cmdClass) {
-                SEL selLoad = sel_registerName("loadWorldWithSaveDict:saveID:port:maxPlayers:saveDelay:worldWidthMacro:credit:cloudSalt:ownerName:privacy:convertToCustomRules:noExit:");
-                Method mLoad = class_getInstanceMethod(cmdClass, selLoad);
-                if (mLoad) {
-                    original_LoadWorld = (LoadWorld_PTR)method_getImplementation(mLoad);
-                    method_setImplementation(mLoad, (IMP)hooked_LoadWorld);
-                    hook_cmd_installed = true;
-                    printf("[MODE-MGR] Hook instalado en CommandLineDelegate.\n");
-                }
-            }
-        }
+static bool Mode_InstallCommandHook(void) {
+    Class commandClass = objc_getClass("CommandLineDelegate");
+    if (!commandClass) return false;
 
-        // 2. Hookear World (Para VANILLA/EXPERT Post-Carga)
-        if (!hook_world_installed) {
-            Class worldClass = objc_getClass("World");
-            if (worldClass) {
-                SEL loadSel = sel_registerName("loadGame");
-                Method loadMethod = class_getInstanceMethod(worldClass, loadSel);
-                
-                SEL rulesSel = sel_registerName("customRulesChanged");
-                Method rulesMethod = class_getInstanceMethod(worldClass, rulesSel);
+    SEL selector = sel_registerName(
+        "loadWorldWithSaveDict:saveID:port:maxPlayers:saveDelay:"
+        "worldWidthMacro:credit:cloudSalt:ownerName:privacy:"
+        "convertToCustomRules:noExit:");
+    Method method = class_getInstanceMethod(commandClass, selector);
+    if (!method || method_getNumberOfArguments(method) != 14U) return false;
 
-                if (loadMethod && rulesMethod) {
-                    original_LoadGame = (LoadGame_PTR)method_getImplementation(loadMethod);
-                    original_RulesChanged = (RulesChanged_PTR)method_getImplementation(rulesMethod);
-                    
-                    method_setImplementation(loadMethod, (IMP)hooked_LoadGame);
-                    hook_world_installed = true;
-                    printf("[MODE-MGR] Hook instalado en World (LoadGame).\n");
-                }
-            }
-        }
-
-        usleep(10000); // 10ms
-        attempts++;
+    IMP current = method_getImplementation(method);
+    if (!current) return false;
+    if (current == (IMP)Mode_HookLoadWorld) {
+        return Mode_OriginalLoadWorld != NULL;
     }
-    
-    if (!hook_cmd_installed || !hook_world_installed) {
-        printf("[MODE-MGR] ADVERTENCIA: No se pudieron instalar todos los hooks.\n");
+
+    IMP previous = method_setImplementation(method, (IMP)Mode_HookLoadWorld);
+    if (!previous) return false;
+
+    Mode_OriginalLoadWorld = (Mode_LoadWorldIMP)previous;
+    return true;
+}
+
+static bool Mode_InstallWorldHook(void) {
+    Class worldClass = objc_getClass("World");
+    if (!worldClass) return false;
+
+    SEL loadSelector = sel_registerName("loadGame");
+    SEL rulesSelector = sel_registerName("customRulesChanged");
+    Method loadMethod = class_getInstanceMethod(worldClass, loadSelector);
+    Method rulesMethod = class_getInstanceMethod(worldClass, rulesSelector);
+
+    if (!loadMethod || !rulesMethod ||
+        method_getNumberOfArguments(loadMethod) != 2U ||
+        method_getNumberOfArguments(rulesMethod) != 2U) {
+        return false;
     }
+
+    IMP currentLoad = method_getImplementation(loadMethod);
+    IMP currentRules = method_getImplementation(rulesMethod);
+    if (!currentLoad || !currentRules) return false;
+
+    if (currentLoad == (IMP)Mode_HookLoadGame) {
+        return Mode_OriginalLoadGame != NULL &&
+               Mode_OriginalRulesChanged != NULL;
+    }
+
+    IMP previousLoad =
+        method_setImplementation(loadMethod, (IMP)Mode_HookLoadGame);
+    if (!previousLoad) return false;
+
+    Mode_OriginalLoadGame = (Mode_LoadGameIMP)previousLoad;
+    Mode_OriginalRulesChanged = (Mode_RulesChangedIMP)currentRules;
+    return true;
+}
+
+static void *Mode_InstallThread(void *argument) {
+    (void)argument;
+
+    const struct timespec retryDelay = {
+        .tv_sec = 0,
+        .tv_nsec = MODE_RETRY_NS
+    };
+
+    for (unsigned int attempt = 0;
+         attempt < MODE_RETRY_ATTEMPTS;
+         ++attempt) {
+        if (!Mode_CommandHookInstalled)
+            Mode_CommandHookInstalled = Mode_InstallCommandHook();
+
+        if (!Mode_WorldHookInstalled)
+            Mode_WorldHookInstalled = Mode_InstallWorldHook();
+
+        if (Mode_CommandHookInstalled && Mode_WorldHookInstalled) break;
+        nanosleep(&retryDelay, NULL);
+    }
+
+    fprintf(stderr, "[MODE-MGR] loadWorld hook: %s\n",
+            Mode_CommandHookInstalled ? "ACTIVE" : "UNAVAILABLE");
+    fprintf(stderr, "[MODE-MGR] loadGame/customRulesChanged hooks: %s\n",
+            Mode_WorldHookInstalled ? "ACTIVE" : "UNAVAILABLE");
     return NULL;
 }
 
 __attribute__((constructor))
-void init_patch() {
-    pthread_t thread_id;
-    pthread_create(&thread_id, NULL, install_thread, NULL);
-    pthread_detach(thread_id);
+static void Mode_Entry(void) {
+    pthread_t thread;
+    int result = pthread_create(&thread, NULL, Mode_InstallThread, NULL);
+    if (result != 0) {
+        fprintf(stderr, "[MODE-MGR] Failed to start installer thread: %d\n",
+                result);
+        return;
+    }
+
+    result = pthread_detach(thread);
+    if (result != 0) {
+        fprintf(stderr, "[MODE-MGR] Warning: could not detach installer thread: %d\n",
+                result);
+    }
 }
