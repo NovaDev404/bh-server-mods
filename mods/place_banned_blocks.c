@@ -293,9 +293,9 @@ static void* OMNI_Init(void* arg) {
             if (mC) {
                 Real_OMNI_Cmd = (OMNI_CmdFunc)method_getImplementation(mC);
                 method_setImplementation(mC, (IMP)Hook_OMNI_Cmd);
-                printf("[PlaceBlocks] Command hook installed.\\n");
+                printf("[PlaceBlocks] Command hook installed.\n");
             } else {
-                printf("[PlaceBlocks] Command method not found.\\n");
+                printf("[PlaceBlocks] Command method not found.\n");
             }
             BH_CommandHookUnlock(hook_lock_fd);
         }
