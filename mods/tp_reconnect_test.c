@@ -412,6 +412,7 @@ static bool TPT_SendNetUpdate(id dynamicWorld, id blockhead) {
 
 static bool TPT_ScheduleSelector(id server, const char *selectorName,
                                  IMP callback, id object, double delay);
+static bool TPT_DisconnectForReconnect(id server, id clientID);
 
 static bool TPT_SetServerControlled(id blockhead, bool enabled) {
     if (!blockhead) return false;
@@ -420,7 +421,7 @@ static bool TPT_SetServerControlled(id blockhead, bool enabled) {
     Method method = class_getInstanceMethod(object_getClass(blockhead), sel);
     if (!method) {
         fprintf(stderr,
-                "[TPReconnectTest] Server-control setter unavailable on %s.\\n",
+                "[TPReconnectTest] Server-control setter unavailable on %s.\n",
                 class_getName(object_getClass(blockhead)));
         return false;
     }
@@ -434,7 +435,7 @@ static bool TPT_SetServerControlled(id blockhead, bool enabled) {
                  (valueType[0] == 'C' || valueType[0] == 'c' ||
                   valueType[0] == 'B');
     fprintf(stderr,
-            "[TPReconnectTest] Server-control setter encoding=%s valid=%d value=%d.\\n",
+            "[TPReconnectTest] Server-control setter encoding=%s valid=%d value=%d.\n",
             encoding ? encoding : "unknown", valid ? 1 : 0, enabled ? 1 : 0);
     free(returnType);
     free(valueType);
@@ -451,7 +452,7 @@ static void TPT_RestoreControlAfterDelay(id server, SEL selector, id blockhead) 
     (void)selector;
     if (TPT_SetServerControlled(blockhead, false)) {
         fprintf(stderr,
-                "[TPReconnectTest] Restored client control after temporary server authority.\\n");
+                "[TPReconnectTest] Restored client control after temporary server authority.\n");
     }
 }
 
@@ -508,7 +509,7 @@ static id TPT_FindBlockheadAfterDisconnect(id dynamicWorld, id clientID,
         );
         id found = TPT_FindBlockheadInCollection(collection, clientID, playerName);
         fprintf(stderr,
-                "[TPReconnectTest] Post-disconnect search %s: collection=%p result=%p.\\n",
+                "[TPReconnectTest] Post-disconnect search %s: collection=%p result=%p.\n",
                 selectors[i], collection, found);
         if (found) return found;
     }
@@ -516,7 +517,7 @@ static id TPT_FindBlockheadAfterDisconnect(id dynamicWorld, id clientID,
     id netBlockheads = TPT_ObjectIvar(dynamicWorld, "netBlockheads");
     id found = TPT_FindBlockheadInCollection(netBlockheads, clientID, playerName);
     fprintf(stderr,
-            "[TPReconnectTest] Post-disconnect fallback netBlockheads=%p result=%p.\\n",
+            "[TPReconnectTest] Post-disconnect fallback netBlockheads=%p result=%p.\n",
             netBlockheads, found);
     return found;
 }
@@ -531,7 +532,7 @@ static bool TPT_ScheduleSelector(id server, const char *selectorName,
     if (!callbackMethod) {
         if (!class_addMethod(cls, callbackSel, callback, "v@:@")) {
             fprintf(stderr,
-                    "[TPReconnectTest] Could not register callback %s.\\n",
+                    "[TPReconnectTest] Could not register callback %s.\n",
                     selectorName);
             return false;
         }
@@ -557,7 +558,7 @@ static bool TPT_ScheduleSelector(id server, const char *selectorName,
     free(delayType);
     if (!valid) {
         fprintf(stderr,
-                "[TPReconnectTest] Invalid performSelector:withObject:afterDelay: signature.\\n");
+                "[TPReconnectTest] Invalid performSelector:withObject:afterDelay: signature.\n");
         return false;
     }
 
@@ -575,7 +576,7 @@ static void TPT_ApplyTeleportAfterDisconnect(id server, SEL selector,
 
     if (TPT_IsConnected(server, clientID)) {
         fprintf(stderr,
-                "[TPReconnectTest] Player reconnected before post-disconnect teleport; aborting.\\n");
+                "[TPReconnectTest] Player reconnected before post-disconnect teleport; aborting.\n");
         TPT_DrainPool(pool);
         return;
     }
@@ -592,7 +593,7 @@ static void TPT_ApplyTeleportAfterDisconnect(id server, SEL selector,
     if (loadMethod) {
         ((TPT_VoidIMP)method_getImplementation(loadMethod))(dynamicWorld, loadSel);
         fprintf(stderr,
-                "[TPReconnectTest] Refreshed disconnected Blockheads before lookup.\\n");
+                "[TPReconnectTest] Refreshed disconnected Blockheads before lookup.\n");
     }
 
     id blockhead = TPT_FindBlockheadAfterDisconnect(
@@ -600,7 +601,7 @@ static void TPT_ApplyTeleportAfterDisconnect(id server, SEL selector,
     );
     if (!blockhead) {
         fprintf(stderr,
-                "[TPReconnectTest] Could not find %s's Blockhead after disconnect.\\n",
+                "[TPReconnectTest] Could not find %s's Blockhead after disconnect.\n",
                 playerName && *playerName ? playerName : "player");
         TPT_SendMessage(server,
             "[TP Test] Disconnected, but could not find the Blockhead to teleport. Check server logs.");
@@ -611,7 +612,7 @@ static void TPT_ApplyTeleportAfterDisconnect(id server, SEL selector,
     uint64_t spawnPosition = 0;
     if (!TPT_GetSpawnPosition(world, &spawnPosition)) {
         fprintf(stderr,
-                "[TPReconnectTest] Could not read spawn position after disconnect.\\n");
+                "[TPReconnectTest] Could not read spawn position after disconnect.\n");
         TPT_DrainPool(pool);
         return;
     }
@@ -619,7 +620,7 @@ static void TPT_ApplyTeleportAfterDisconnect(id server, SEL selector,
     TPT_IntPair before = {0, 0};
     TPT_GetBlockheadPosition(blockhead, &before);
     fprintf(stderr,
-            "[TPReconnectTest] Post-disconnect target=%p active=%d before=(%d,%d).\\n",
+            "[TPReconnectTest] Post-disconnect target=%p active=%d before=(%d,%d).\n",
             blockhead, TPT_IsActiveBlockhead(blockhead) ? 1 : 0,
             before.x, before.y);
 
@@ -634,7 +635,7 @@ static void TPT_ApplyTeleportAfterDisconnect(id server, SEL selector,
     TPT_IntPair after = {0, 0};
     TPT_GetBlockheadPosition(blockhead, &after);
     fprintf(stderr,
-            "[TPReconnectTest] Post-disconnect teleport result=(%d,%d) save=%d.\\n",
+            "[TPReconnectTest] Post-disconnect teleport result=(%d,%d) save=%d.\n",
             after.x, after.y, saved ? 1 : 0);
 
     if (saved) {
@@ -654,23 +655,23 @@ static void TPT_ApplyTeleportAfterDisconnect(id server, SEL selector,
 static void TPT_DisconnectAfterDelay(id server, SEL selector, id clientID) {
     (void)selector;
     fprintf(stderr,
-            "[TPReconnectTest] Five-second timer fired; disconnecting on the server thread.\\n");
+            "[TPReconnectTest] Five-second timer fired; disconnecting on the server thread.\n");
 
     if (!TPT_DisconnectForReconnect(server, clientID)) {
         TPT_SendMessage(server,
             "[TP Test] Delayed native disconnect failed; player remains connected.");
         fprintf(stderr,
-                "[TPReconnectTest] Delayed native disconnect method unavailable.\\n");
+                "[TPReconnectTest] Delayed native disconnect method unavailable.\n");
         return;
     }
 
     fprintf(stderr,
-            "[TPReconnectTest] Disconnect requested. Teleport will run after disconnect cleanup.\\n");
+            "[TPReconnectTest] Disconnect requested. Teleport will run after disconnect cleanup.\n");
     if (!TPT_ScheduleSelector(
             server, "tpt_applyTeleportAfterDisconnect:",
             (IMP)TPT_ApplyTeleportAfterDisconnect, clientID, 0.5)) {
         fprintf(stderr,
-                "[TPReconnectTest] Could not schedule post-disconnect teleport.\\n");
+                "[TPReconnectTest] Could not schedule post-disconnect teleport.\n");
         TPT_SendMessage(server,
             "[TP Test] Disconnected, but could not schedule the post-disconnect teleport.");
     }
@@ -719,12 +720,12 @@ static bool TPT_QueueReconnect(id server, id clientID,
             server, "tpt_disconnectAfterReconnectDelay:",
             (IMP)TPT_DisconnectAfterDelay, clientID, 5.0)) {
         fprintf(stderr,
-                "[TPReconnectTest] Could not schedule delayed disconnect on server run loop.\\n");
+                "[TPReconnectTest] Could not schedule delayed disconnect on server run loop.\n");
         return false;
     }
 
     fprintf(stderr,
-            "[TPReconnectTest] Scheduled disconnect in 5 seconds; teleport will happen afterwards.\\n");
+            "[TPReconnectTest] Scheduled disconnect in 5 seconds; teleport will happen afterwards.\n");
     return true;
 }
 
@@ -802,7 +803,7 @@ static void TPT_HandleCommand(id self, SEL command, id commandString, id clientI
     }
 
     if (noReconnect) {
-        fprintf(stderr, "[TPReconnectTest] Running no-reconnect test for %s.\\n",
+        fprintf(stderr, "[TPReconnectTest] Running no-reconnect test for %s.\n",
                 playerName && *playerName ? playerName : "unknown player");
 
         bool serverControl = TPT_SetServerControlled(blockhead, true);
@@ -837,7 +838,7 @@ static void TPT_HandleCommand(id self, SEL command, id commandString, id clientI
     }
 
     fprintf(stderr,
-            "[TPReconnectTest] Running disconnect-first reconnect test for %s.\\n",
+            "[TPReconnectTest] Running disconnect-first reconnect test for %s.\n",
             playerName && *playerName ? playerName : "unknown player");
 
     /*
