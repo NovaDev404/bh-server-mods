@@ -626,9 +626,9 @@ static void* WE_U_Init(void* arg) {
             if (mCmd) {
                 WE_U_Real_Cmd = (WE_CmdFunc)method_getImplementation(mCmd);
                 method_setImplementation(mCmd, (IMP)WE_U_Hook_Cmd);
-                printf("[WE] Command hook installed.\\n");
+                printf("[WE] Command hook installed.\n");
             } else {
-                printf("[WE] Command method not found.\\n");
+                printf("[WE] Command method not found.\n");
             }
             BH_CommandHookUnlock(hook_lock_fd);
         }
