@@ -315,9 +315,9 @@ static void* MSpawn_Init(void* arg) {
             if (mC) {
                 Real_MSpawn_Cmd = (MS_CmdFunc)method_getImplementation(mC);
                 method_setImplementation(mC, (IMP)Hook_MSpawn_Cmd);
-                printf("[MSpawn] Command hook installed.\\n");
+                printf("[MSpawn] Command hook installed.\n");
             } else {
-                printf("[MSpawn] Command method not found.\\n");
+                printf("[MSpawn] Command method not found.\n");
             }
             BH_CommandHookUnlock(hook_lock_fd);
         }
