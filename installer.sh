@@ -54,6 +54,7 @@ MODS_FILES=(
     "world_edit.c"
     "coordinates.c"
     "teleportation.c"
+    "tp_reconnect_test.c"
 )
 
 declare -a PACKAGES_DEBIAN=(

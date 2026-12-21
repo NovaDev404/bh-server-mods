@@ -456,6 +456,32 @@ static bool TP_GetSavedCoordinates(const char *playerName, uint64_t *position,
     return true;
 }
 
+
+static bool TP_IsReconnectTestCommand(const char *raw) {
+    if (!raw || strncasecmp(raw, "/tp", 3) != 0 ||
+        (raw[3] != '\0' && !isspace((unsigned char)raw[3]))) return false;
+
+    const char *cursor = raw + 3;
+    while (*cursor && isspace((unsigned char)*cursor)) cursor++;
+
+    char token[32];
+    size_t length = 0;
+    while (cursor[length] && !isspace((unsigned char)cursor[length])) {
+        if (length + 1 >= sizeof(token)) return false;
+        token[length] = cursor[length];
+        length++;
+    }
+    token[length] = '\0';
+
+    if (!length) return false;
+    cursor += length;
+    while (*cursor && isspace((unsigned char)*cursor)) cursor++;
+    if (*cursor != '\0') return false;
+
+    return strcasecmp(token, "noReconnect") == 0 ||
+           strcasecmp(token, "reconnect") == 0;
+}
+
 static void TP_ShowUsage(id server) {
     TP_SendMessage(server, "[Teleport] /tp PlayerName | /tp p1 p2 (mod/admin) | /tp spawn | /tp coords | /tp PlayerName coords (mod/admin)");
 }
@@ -464,6 +490,15 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
     const char *raw = TP_UTF8(commandString);
     if (!raw || strncasecmp(raw, "/tp", 3) != 0 ||
         (raw[3] != '\0' && !isspace((unsigned char)raw[3]))) {
+        if (TP_RealCommand) TP_RealCommand(self, command, commandString, clientID);
+        return;
+    }
+
+    /*
+     * These two exact subcommands belong to the separate reconnect-test mod.
+     * Forward them through the hook chain regardless of module load order.
+     */
+    if (TP_IsReconnectTestCommand(raw)) {
         if (TP_RealCommand) TP_RealCommand(self, command, commandString, clientID);
         return;
     }
