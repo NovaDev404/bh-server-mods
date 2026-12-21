@@ -1,6 +1,7 @@
 //Command: /godchest (then place an empty wood chest)
 
 #define _GNU_SOURCE
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
