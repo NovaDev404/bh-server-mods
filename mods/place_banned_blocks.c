@@ -12,6 +12,7 @@
 #include <ctype.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
+#include "command_hook_lock.h"
 
 // --- CONFIG ---
 #define OMNI_SERVER_CLASS "BHServer"
@@ -286,9 +287,18 @@ static void* OMNI_Init(void* arg) {
     sleep(1);
     Class clsSrv = objc_getClass(OMNI_SERVER_CLASS);
     if (clsSrv) {
-        Method mC = class_getInstanceMethod(clsSrv, sel_registerName("handleCommand:issueClient:"));
-        Real_OMNI_Cmd = (OMNI_CmdFunc)method_getImplementation(mC);
-        method_setImplementation(mC, (IMP)Hook_OMNI_Cmd);
+        int hook_lock_fd = BH_CommandHookLock();
+        if (hook_lock_fd >= 0) {
+            Method mC = class_getInstanceMethod(clsSrv, sel_registerName("handleCommand:issueClient:"));
+            if (mC) {
+                Real_OMNI_Cmd = (OMNI_CmdFunc)method_getImplementation(mC);
+                method_setImplementation(mC, (IMP)Hook_OMNI_Cmd);
+                printf("[PlaceBlocks] Command hook installed.\\n");
+            } else {
+                printf("[PlaceBlocks] Command method not found.\\n");
+            }
+            BH_CommandHookUnlock(hook_lock_fd);
+        }
         
         Method mT = class_getInstanceMethod(clsSrv, sel_registerName("sendChatMessage:displayNotification:sendToClients:"));
         Real_OMNI_Chat = (OMNI_ChatFunc)method_getImplementation(mT);
