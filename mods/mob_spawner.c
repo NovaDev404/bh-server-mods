@@ -12,6 +12,7 @@
 #include <ctype.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
+#include "command_hook_lock.h"
 
 #define MS_SERVER_CLASS "BHServer"
 
@@ -308,9 +309,18 @@ static void* MSpawn_Init(void* arg) {
     sleep(1);
     Class cls = objc_getClass(MS_SERVER_CLASS);
     if (cls) {
-        Method mC = class_getInstanceMethod(cls, sel_registerName("handleCommand:issueClient:"));
-        Real_MSpawn_Cmd = (MS_CmdFunc)method_getImplementation(mC);
-        method_setImplementation(mC, (IMP)Hook_MSpawn_Cmd);
+        int hook_lock_fd = BH_CommandHookLock();
+        if (hook_lock_fd >= 0) {
+            Method mC = class_getInstanceMethod(cls, sel_registerName("handleCommand:issueClient:"));
+            if (mC) {
+                Real_MSpawn_Cmd = (MS_CmdFunc)method_getImplementation(mC);
+                method_setImplementation(mC, (IMP)Hook_MSpawn_Cmd);
+                printf("[MSpawn] Command hook installed.\\n");
+            } else {
+                printf("[MSpawn] Command method not found.\\n");
+            }
+            BH_CommandHookUnlock(hook_lock_fd);
+        }
         
         Method mT = class_getInstanceMethod(cls, sel_registerName("sendChatMessage:displayNotification:sendToClients:"));
         Real_MSpawn_Chat = (MS_ChatFunc)method_getImplementation(mT);
