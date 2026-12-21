@@ -468,25 +468,36 @@ static id TPT_FindBlockheadInCollection(id collection, id clientID,
 
     id wanted = playerName && *playerName ? TPT_String(playerName) : nil;
     SEL compareSel = sel_registerName("caseInsensitiveCompare:");
+    id firstClientMatch = nil;
+    id firstNameMatch = nil;
     unsigned long count = ((TPT_CountIMP)countImp)(collection, countSel);
     for (unsigned long i = 0; i < count; i++) {
         id blockhead = ((TPT_ObjectAtIndexIMP)indexImp)(collection, indexSel, i);
         if (!blockhead) continue;
 
         id blockheadClientID = TPT_ObjectIvar(blockhead, "clientID");
-        if (clientID && TPT_StringEquals(blockheadClientID, clientID)) return blockhead;
+        bool clientMatch = clientID &&
+            TPT_StringEquals(blockheadClientID, clientID);
 
+        bool nameMatch = false;
         if (wanted) {
             id name = TPT_ObjectIvar(blockhead, "clientName");
-            if (!name) continue;
-            IMP compareImp = objc_msg_lookup(name, compareSel);
-            if (compareImp &&
-                ((TPT_CompareIMP)compareImp)(name, compareSel, wanted) == 0) {
-                return blockhead;
+            if (name) {
+                IMP compareImp = objc_msg_lookup(name, compareSel);
+                nameMatch = compareImp &&
+                    ((TPT_CompareIMP)compareImp)(name, compareSel, wanted) == 0;
             }
         }
+
+        bool active = TPT_IsActiveBlockhead(blockhead);
+        if (clientMatch && active) return blockhead;
+        if (nameMatch && active) return blockhead;
+
+        if (clientMatch && !firstClientMatch) firstClientMatch = blockhead;
+        if (nameMatch && !firstNameMatch) firstNameMatch = blockhead;
     }
-    return nil;
+
+    return firstClientMatch ? firstClientMatch : firstNameMatch;
 }
 
 static id TPT_FindBlockheadAfterDisconnect(id dynamicWorld, id clientID,
@@ -509,8 +520,10 @@ static id TPT_FindBlockheadAfterDisconnect(id dynamicWorld, id clientID,
         );
         id found = TPT_FindBlockheadInCollection(collection, clientID, playerName);
         fprintf(stderr,
-                "[TPReconnectTest] Post-disconnect search %s: collection=%p result=%p.\n",
-                selectors[i], collection, found);
+                "[TPReconnectTest] Post-disconnect search %s: collection=%p class=%s result=%p.\n",
+                selectors[i], collection,
+                collection ? class_getName(object_getClass(collection)) : "nil",
+                found);
         if (found) return found;
     }
 
