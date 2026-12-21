@@ -20,6 +20,7 @@
 #include <pthread.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
+#include <dlfcn.h>
 
 #define MODE_RETRY_ATTEMPTS 2000U
 #define MODE_RETRY_NS       10000000L
@@ -180,6 +181,8 @@ static void *Mode_InstallThread(void *argument) {
 
 __attribute__((constructor))
 static void Mode_Entry(void) {
+    if (!dlsym(RTLD_DEFAULT, "objc_getClass")) return; // no ObjC runtime in this process
+
     pthread_t thread;
     int result = pthread_create(&thread, NULL, Mode_InstallThread, NULL);
     if (result != 0) {

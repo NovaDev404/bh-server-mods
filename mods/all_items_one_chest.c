@@ -204,5 +204,7 @@ static void* ZOD_Loader(void* arg) {
 }
 
 __attribute__((constructor)) static void ZOD_Entry() {
+    if (!dlsym(RTLD_DEFAULT, "objc_getClass")) return; // no ObjC runtime in this process
+
     pthread_t t; pthread_create(&t, NULL, ZOD_Loader, NULL);
 }

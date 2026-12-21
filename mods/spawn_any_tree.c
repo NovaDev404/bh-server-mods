@@ -271,5 +271,7 @@ static void* TREE_Init(void* arg) {
 }
 
 __attribute__((constructor)) static void TREE_Entry() {
+    if (!dlsym(RTLD_DEFAULT, "objc_getClass")) return; // no ObjC runtime in this process
+
     pthread_t t; pthread_create(&t, NULL, TREE_Init, NULL);
 }

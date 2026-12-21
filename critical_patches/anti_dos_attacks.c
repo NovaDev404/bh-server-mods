@@ -26,6 +26,7 @@
 #include <unistd.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
+#include <dlfcn.h>
 
 /* ------------------------------------------------------------------------- */
 /* Configuration                                                             */
@@ -884,6 +885,8 @@ static void *IronDome_Loader(void *argument) {
 }
 
 __attribute__((constructor)) static void IronDome_Entry(void) {
+    if (!dlsym(RTLD_DEFAULT, "objc_getClass")) return; // no ObjC runtime in this process
+
     /* Install the ENet detour synchronously from the shared-object constructor,
      * before starting our loader thread. This is intended for startup loading
      * (for example LD_PRELOAD), before the server begins servicing peers. */

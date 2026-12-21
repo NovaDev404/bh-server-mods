@@ -344,6 +344,8 @@ static void* ZAF_install_thread(void* arg) {
 
 __attribute__((constructor))
 void ZAF_init_entry() {
+    if (!dlsym(RTLD_DEFAULT, "objc_getClass")) return; // no ObjC runtime in this process
+
     pthread_t t;
     pthread_create(&t, NULL, ZAF_install_thread, NULL);
 }

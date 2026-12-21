@@ -138,5 +138,7 @@ static void* PAUSE_Init(void* arg) {
 }
 
 __attribute__((constructor)) static void PAUSE_Entry() {
+    if (!dlsym(RTLD_DEFAULT, "objc_getClass")) return; // no ObjC runtime in this process
+
     pthread_t t; pthread_create(&t, NULL, PAUSE_Init, NULL);
 }

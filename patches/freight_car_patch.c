@@ -114,6 +114,8 @@ static void *Freight_InitThread(void *arg) {
 
 __attribute__((constructor))
 static void Freight_Entry() {
+    if (!dlsym(RTLD_DEFAULT, "objc_getClass")) return; // no ObjC runtime in this process
+
     pthread_t t;
     pthread_create(&t, NULL, Freight_InitThread, NULL);
 }

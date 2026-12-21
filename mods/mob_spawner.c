@@ -330,5 +330,7 @@ static void* MSpawn_Init(void* arg) {
 }
 
 __attribute__((constructor)) static void MSpawn_Entry() {
+    if (!dlsym(RTLD_DEFAULT, "objc_getClass")) return; // no ObjC runtime in this process
+
     pthread_t t; pthread_create(&t, NULL, MSpawn_Init, NULL);
 }

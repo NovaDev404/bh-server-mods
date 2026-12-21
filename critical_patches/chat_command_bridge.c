@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <dlfcn.h>
 
 /*
  * Player chat arrives through:
@@ -210,6 +211,8 @@ static void *CCB_InstallThread(void *unused) {
 
 __attribute__((constructor))
 static void CCB_Entry(void) {
+    if (!dlsym(RTLD_DEFAULT, "objc_getClass")) return; // no ObjC runtime in this process
+
     pthread_t thread;
     if (pthread_create(&thread, NULL, CCB_InstallThread, NULL) == 0) {
         pthread_detach(thread);
