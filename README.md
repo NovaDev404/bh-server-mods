@@ -92,7 +92,7 @@ sudo apt install curl -y
 This command downloads and executes the full installer:
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/noxthewildshadow/The-Blockheads-Server-BETA/main/installer.sh | sudo bash
+curl -sSL https://raw.githubusercontent.com/NovaDev404/blockheads-server-plugins/main/installer.sh | sudo bash
 ```
 
 #### What the installer does automatically
@@ -315,6 +315,12 @@ If enabled during startup, `rank_manager.sh` runs in the background.
   ```
 
 ---
+
+### Where mod commands work
+
+Native mod commands are handled by the game's `BHServer` chat-command method.
+Enter them in the in-game player chat while connected to the server. They are
+not terminal commands in the Linux server console.
 
 ## Troubleshooting
 
