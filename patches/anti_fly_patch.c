@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <strings.h> 
 #include <pthread.h>
+#include "command_hook_lock.h"
 
 // --- CONFIGURATION ---
 #define ZAF_GRACE_TIME 5.0f    // 5 Seconds immunity upon entry
@@ -297,12 +298,18 @@ static void* ZAF_install_thread(void* arg) {
         Method mChat = ZAF_class_getInstanceMethod(clsSrv, ZAF_Sel_SendChat);
         if (mChat) ZAF_Func_SendChat = (ZAF_IMP_Chat)ZAF_method_getImplementation(mChat);
 
-        // Command Hook
-        Method mCmd = ZAF_class_getInstanceMethod(clsSrv, ZAF_sel_registerName("handleCommand:issueClient:"));
-        if (mCmd) {
-            ZAF_orig_Srv_HandleCmd = ZAF_method_getImplementation(mCmd);
-            ZAF_method_setImplementation(mCmd, (ZAF_IMP)ZAF_Hook_Srv_HandleCmd);
-            printf("[Anti-Fly] In-Game Command Hook Active.\n");
+        // Command Hook (serialized with the other preloaded command modules)
+        int hook_lock_fd = BH_CommandHookLock();
+        if (hook_lock_fd >= 0) {
+            Method mCmd = ZAF_class_getInstanceMethod(clsSrv, ZAF_sel_registerName("handleCommand:issueClient:"));
+            if (mCmd) {
+                ZAF_orig_Srv_HandleCmd = ZAF_method_getImplementation(mCmd);
+                ZAF_method_setImplementation(mCmd, (ZAF_IMP)ZAF_Hook_Srv_HandleCmd);
+                printf("[Anti-Fly] In-Game Command Hook Active.\n");
+            } else {
+                printf("[Anti-Fly] Command method not found.\n");
+            }
+            BH_CommandHookUnlock(hook_lock_fd);
         }
     }
 
