@@ -92,8 +92,8 @@ typedef void (*WE_RemBackFunc)(id, SEL, unsigned long long, id);
 typedef void (*WE_RemBgContFunc)(id, SEL, void*, unsigned long long, id);
 typedef id (*WE_DynRemFunc)(id, SEL, unsigned long long); 
 typedef id (*WE_DynRemObjFunc)(id, SEL, unsigned long long, id); 
-typedef id   (*WE_CmdFunc)(id, SEL, id, id);
-typedef void (*WE_ChatFunc)(id, SEL, id, id);
+typedef void (*WE_CmdFunc)(id, SEL, id, id);
+typedef void (*WE_ChatFunc)(id, SEL, id, BOOL, id);
 typedef const char* (*WE_StrFunc)(id, SEL);
 typedef id   (*WE_StrFactoryFunc)(id, SEL, const char*);
 typedef void* (*WE_TileAtFunc)(int, int, id);
@@ -147,7 +147,7 @@ static void WE_Chat(const char* fmt, ...) {
     va_start(args, fmt);
     vsnprintf(buffer, sizeof(buffer), fmt, args);
     va_end(args);
-    WE_U_Real_Chat(WE_U_Server, sel_registerName(SEL_CHAT), WE_MkStr(buffer), NULL);
+    WE_U_Real_Chat(WE_U_Server, sel_registerName(SEL_CHAT), WE_MkStr(buffer), 1, nil);
 }
 
 // --- FULL PARSER ---
@@ -542,24 +542,24 @@ bool WE_IsCommand(const char* text, const char* cmd) {
     return (text[cmdLen] == ' ' || text[cmdLen] == '\0');
 }
 
-id WE_U_Hook_Cmd(id self, SEL _cmd, id commandStr, id client) {
+void WE_U_Hook_Cmd(id self, SEL _cmd, id commandStr, id client) {
     WE_U_Server = self; 
     const char* raw = WE_GetStr(commandStr);
-    if (!raw) return WE_U_Real_Cmd(self, _cmd, commandStr, client);
+    if (!raw) { WE_U_Real_Cmd(self, _cmd, commandStr, client); return; }
     char text[256]; strncpy(text, raw, 255); text[255] = 0;
 
     if (strcasecmp(text, "/we") == 0) {
         WE_U_Mode = WE_OFF; WE_U_HasP1 = false; WE_U_HasP2 = false;
-        WE_Chat("[WE] Selection cleared."); return NULL;
+        WE_Chat("[WE] Selection cleared."); return;
     }
-    if (strcasecmp(text, "/p1") == 0) { WE_U_Mode = WE_MODE_P1; WE_Chat("[WE] Place a block to set Point 1."); return NULL; }
-    if (strcasecmp(text, "/p2") == 0) { WE_U_Mode = WE_MODE_P2; WE_Chat("[WE] Place a block to set Point 2."); return NULL; }
+    if (strcasecmp(text, "/p1") == 0) { WE_U_Mode = WE_MODE_P1; WE_Chat("[WE] Place a block to set Point 1."); return; }
+    if (strcasecmp(text, "/p2") == 0) { WE_U_Mode = WE_MODE_P2; WE_Chat("[WE] Place a block to set Point 2."); return; }
 
     if (WE_IsCommand(text, "/del")) {
         char* token = strtok(text, " "); char* arg = strtok(NULL, " "); 
         WE_BlockDef target = arg ? WE_Parse(arg) : (WE_BlockDef){-1,0,0};
         WE_Chat("[WE] Deleting %s...", arg ? arg : "selection");
-        WE_BlockDef dummy = {0}; WE_U_RunOp(1, target, dummy, client); return NULL;
+        WE_BlockDef dummy = {0}; WE_U_RunOp(1, target, dummy, client); return;
     }
     
     if (WE_IsCommand(text, "/set")) {
@@ -569,7 +569,7 @@ id WE_U_Hook_Cmd(id self, SEL _cmd, id commandStr, id client) {
             WE_BlockDef def = WE_Parse(arg); WE_BlockDef dummy = {0}; 
             WE_U_RunOp(2, def, dummy, client); 
         } else WE_Chat("[WE] Usage: /set <block>");
-        return NULL;
+        return;
     }
 
     if (WE_IsCommand(text, "/replace")) {
@@ -578,10 +578,10 @@ id WE_U_Hook_Cmd(id self, SEL _cmd, id commandStr, id client) {
              WE_BlockDef d1 = WE_Parse(arg1); WE_BlockDef d2 = WE_Parse(arg2);
              WE_U_RunOp(3, d1, d2, client);
         } else WE_Chat("[WE] Usage: /replace <old> <new>");
-        return NULL;
+        return;
     }
 
-    return WE_U_Real_Cmd(self, _cmd, commandStr, client);
+    WE_U_Real_Cmd(self, _cmd, commandStr, client); return;
 }
 
 static void* WE_U_Init(void* arg) {
