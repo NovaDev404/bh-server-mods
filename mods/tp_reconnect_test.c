@@ -49,12 +49,6 @@ typedef id (*TPT_AllocIMP)(id, SEL);
 typedef id (*TPT_InitIMP)(id, SEL);
 typedef void (*TPT_DrainIMP)(id, SEL);
 
-typedef struct {
-    id server;
-    id clientID;
-    char playerName[128];
-} TPT_PendingReconnect;
-
 static TPT_CommandIMP TPT_RealCommand = NULL;
 static TPT_ChatIMP TPT_RealChat = NULL;
 
@@ -250,20 +244,6 @@ static bool TPT_IsConnected(id server, id clientID) {
         ((TPT_BoolArgIMP)containsImp)(connectedIDs, containsSel, clientID) != 0;
 }
 
-static void TPT_Retain(id object) {
-    if (!object) return;
-    SEL sel = sel_registerName("retain");
-    IMP imp = objc_msg_lookup(object, sel);
-    if (imp) ((TPT_ObjectGetterIMP)imp)(object, sel);
-}
-
-static void TPT_Release(id object) {
-    if (!object) return;
-    SEL sel = sel_registerName("release");
-    IMP imp = objc_msg_lookup(object, sel);
-    if (imp) ((TPT_DrainIMP)imp)(object, sel);
-}
-
 static void TPT_SendMessage(id server, const char *message) {
     if (!server || !message || !TPT_RealChat) return;
 
@@ -311,6 +291,15 @@ static bool TPT_CallNativeTeleport(id blockhead, uint64_t packedPosition) {
         (int32_t)(uint32_t)(packedPosition & UINT64_C(0xffffffff)),
         (int32_t)(uint32_t)(packedPosition >> 32)
     };
+
+    TPT_IntPair before = {0, 0};
+    if (TPT_GetBlockheadPosition(blockhead, &before) &&
+        before.x == destination.x && before.y == destination.y) {
+        fprintf(stderr,
+                "[TPReconnectTest] Blockhead is already at destination (%d, %d); treating this as an already-completed teleport.\n",
+                destination.x, destination.y);
+        return true;
+    }
 
     const char *encoding = method_getTypeEncoding(method);
     fprintf(stderr,
@@ -365,64 +354,34 @@ static bool TPT_DisconnectForReconnect(id server, id clientID) {
     return true;
 }
 
-static void *TPT_RunReconnect(void *opaque) {
-    TPT_PendingReconnect *pending = (TPT_PendingReconnect *)opaque;
-    if (!pending) return NULL;
-
-    id pool = TPT_CreatePool();
-    sleep(5);
-
-    if (!TPT_IsConnected(pending->server, pending->clientID)) {
-        TPT_SendMessage(pending->server,
-            "[TP Test] Player disconnected before the scheduled reconnect test.");
-    } else if (!TPT_DisconnectForReconnect(pending->server, pending->clientID)) {
-        TPT_SendMessage(pending->server,
-            "[TP Test] Native disconnect method unavailable; player was teleported and saved but remains connected.");
-    } else {
-        char message[220];
-        snprintf(message, sizeof(message),
-                 "[TP Test] Disconnected %s. Rejoin at the starting portal.",
-                 pending->playerName);
-        TPT_SendMessage(pending->server, message);
-    }
-
-    TPT_Release(pending->clientID);
-    TPT_Release(pending->server);
-    free(pending);
-    TPT_DrainPool(pool);
-    return NULL;
-}
-
+/*
+ * This function is called directly from BHServer's command handler.
+ * The native disconnect routine performs its own disconnect handling, so do
+ * not sleep on a detached pthread and call network code from that thread.
+ */
 static bool TPT_QueueReconnect(id server, id clientID,
                                const char *playerName) {
     if (!server || !clientID) return false;
 
-    TPT_PendingReconnect *pending = calloc(1, sizeof(*pending));
-    if (!pending) return false;
-
-    pending->server = server;
-    pending->clientID = clientID;
-    snprintf(pending->playerName, sizeof(pending->playerName), "%s",
+    char message[220];
+    snprintf(message, sizeof(message),
+             "[TP Test] Spawn position saved for %s. Requesting native disconnect for the reconnect test.",
              playerName && *playerName ? playerName : "Player");
+    TPT_SendMessage(server, message);
 
-    TPT_Retain(pending->server);
-    TPT_Retain(pending->clientID);
+    fprintf(stderr,
+            "[TPReconnectTest] Requesting native disconnect on the server command thread.\n");
 
-    pthread_t thread;
-    if (pthread_create(&thread, NULL, TPT_RunReconnect, pending) != 0) {
-        TPT_Release(pending->clientID);
-        TPT_Release(pending->server);
-        free(pending);
+    if (!TPT_DisconnectForReconnect(server, clientID)) {
+        TPT_SendMessage(server,
+            "[TP Test] Native disconnect method unavailable; position was saved but you remain connected.");
+        fprintf(stderr,
+                "[TPReconnectTest] Native disconnect method unavailable.\n");
         return false;
     }
 
-    pthread_detach(thread);
-
-    char message[220];
-    snprintf(message, sizeof(message),
-             "[TP Test] Teleported and saved %s. Disconnecting in 5 seconds; rejoin at spawn.",
-             pending->playerName);
-    TPT_SendMessage(server, message);
+    fprintf(stderr,
+            "[TPReconnectTest] Native disconnect request issued on the server command thread.\n");
     return true;
 }
 
@@ -528,8 +487,9 @@ static void TPT_HandleCommand(id self, SEL command, id commandString, id clientI
     }
 
     /*
-     * Run the native position change on the command/server thread. The
-     * background thread only waits and requests the later disconnect.
+     * Run both the position change and native disconnect request on the
+     * server command thread. Calling the disconnect method from a detached
+     * pthread causes the server's network-send thread assertion to fire.
      */
     TPT_SaveBlockheads(world);
     fprintf(stderr,
