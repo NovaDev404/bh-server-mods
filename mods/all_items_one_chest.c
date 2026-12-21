@@ -38,7 +38,7 @@ typedef void (*ZOD_Void)(id, SEL);
 
 // Hooks
 typedef id (*ZOD_Place_IMP)(id, SEL, id, id, long long, id, id, unsigned char, id, id, id);
-typedef id (*ZOD_Cmd_IMP)(id, SEL, id, id);
+typedef void (*ZOD_Cmd_IMP)(id, SEL, id, id);
 typedef void (*ZOD_Chat_IMP)(id, SEL, id, BOOL, id);
 
 // --- GLOBALS ---
@@ -161,14 +161,14 @@ id ZOD_Place(id self, SEL _cmd, id w, id dw, long long pos, id cache, id item, u
     return chest;
 }
 
-id ZOD_Cmd(id self, SEL _cmd, id cmdStr, id client) {
+void ZOD_Cmd(id self, SEL _cmd, id cmdStr, id client) {
     const char* t = ZOD_CStr(cmdStr);
     if (t && strcasecmp(t, "/godchest") == 0) {
         ZOD_Active = !ZOD_Active;
         ZOD_Msg(self, ZOD_Active ? "[GODCHEST] ON" : "[GODCHEST] OFF");
-        return nil;
+        return;
     }
-    return ZOD_Real_Cmd(self, _cmd, cmdStr, client);
+    ZOD_Real_Cmd(self, _cmd, cmdStr, client); return;
 }
 
 // --- INIT ---
