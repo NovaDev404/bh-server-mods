@@ -11,6 +11,7 @@
 #include <ctype.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
+#include "command_hook_lock.h"
 
 // --- CONFIG ---
 #define ISP_SERVER_CLASS  "BHServer"
@@ -304,9 +305,18 @@ static void* ISP_Init(void* arg) {
     sleep(1);
     Class clsServer = objc_getClass(ISP_SERVER_CLASS);
     if (clsServer) {
-        Method mC = class_getInstanceMethod(clsServer, sel_registerName("handleCommand:issueClient:"));
-        Real_ISP_HandleCmd = (ISP_CmdFunc)method_getImplementation(mC);
-        method_setImplementation(mC, (IMP)Hook_ISP_Cmd);
+        int hook_lock_fd = BH_CommandHookLock();
+        if (hook_lock_fd >= 0) {
+            Method mC = class_getInstanceMethod(clsServer, sel_registerName("handleCommand:issueClient:"));
+            if (mC) {
+                Real_ISP_HandleCmd = (ISP_CmdFunc)method_getImplementation(mC);
+                method_setImplementation(mC, (IMP)Hook_ISP_Cmd);
+                printf("[ItemSpawner] Command hook installed.\\n");
+            } else {
+                printf("[ItemSpawner] Command method not found.\\n");
+            }
+            BH_CommandHookUnlock(hook_lock_fd);
+        }
         Method mT = class_getInstanceMethod(clsServer, sel_registerName("sendChatMessage:displayNotification:sendToClients:"));
         Real_ISP_SendChat = (ISP_ChatFunc)method_getImplementation(mT);
     }
