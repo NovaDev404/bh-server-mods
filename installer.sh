@@ -34,7 +34,7 @@ TEMP_FILE="/tmp/blockheads_server171.tar.gz"
 SERVER_BINARY="blockheads_server171"
 
 # --- CONFIGURACION DE REPOSITORIO ---
-REPO_RAW_URL="https://raw.githubusercontent.com/NovaDev404/blockheads-server-plugins/main"
+REPO_RAW_URL="https://raw.githubusercontent.com/NovaDev404/bh-server-mods/main"
 SERVER_MANAGER_URL="$REPO_RAW_URL/server_manager.sh"
 RANK_MANAGER_URL="$REPO_RAW_URL/rank_manager.sh"
 
@@ -52,6 +52,8 @@ MODS_FILES=(
     "place_banned_blocks.c"
     "spawn_any_tree.c"
     "world_edit.c"
+    "coordinates.c"
+    "teleportation.c"
 )
 
 declare -a PACKAGES_DEBIAN=(

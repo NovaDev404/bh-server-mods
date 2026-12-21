@@ -38,7 +38,7 @@ sudo apt install curl -y
 ### 3. Run the installer
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/NovaDev404/blockheads-server-plugins/main/installer.sh | sudo bash
+curl -sSL https://raw.githubusercontent.com/NovaDev404/bh-server-mods/main/installer.sh | sudo bash
 ```
 
 The installer automatically:
@@ -112,7 +112,11 @@ These critical patches cannot be disabled.
 | `pause_server_world` | Allows the world state to be frozen. |
 | `place_banned_blocks` | Allows admins to place normally restricted blocks. |
 | `spawn_any_tree` | Adds custom tree-generation utilities. |
+| `coordinates` | Adds `/coords` to print and save your current tile coordinates. |
+| `teleportation` | Adds `/tp PlayerName`, `/tp p1 p2` (mod/admin), and `/tp spawn`; coordinate destinations are enabled when Coordinates is loaded. |
 | `freight_car_patch` / `portal_chest_patch` | Fixes or modifies item behaviour to prevent crashes or exploits. |
+
+When both new mods are loaded, `/coords` prints and stores your latest location. `/tp coords` returns you to your own saved location, while `/tp PlayerName coords` (mod/admin) sends that player to theirs. Teleports announce a five-second delay, disconnect the affected player, update their saved position, and require them to rejoin.
 
 ## Server management
 
