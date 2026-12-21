@@ -15,6 +15,7 @@
 #include <ctype.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
+#include "command_hook_lock.h"
 
 // --- CONFIGURATION ---
 #define CF_SERVER_CLASS   "BHServer"
@@ -405,9 +406,18 @@ static void* CFill_Init(void* arg) {
     // Hook Server (Commands/Chat)
     Class clsServer = objc_getClass(CF_SERVER_CLASS);
     if (clsServer) {
-        Method mC = class_getInstanceMethod(clsServer, sel_registerName("handleCommand:issueClient:"));
-        Real_CFill_Cmd = (CF_CmdFunc)method_getImplementation(mC);
-        method_setImplementation(mC, (IMP)Hook_CFill_Cmd);
+        int hook_lock_fd = BH_CommandHookLock();
+        if (hook_lock_fd >= 0) {
+            Method mC = class_getInstanceMethod(clsServer, sel_registerName("handleCommand:issueClient:"));
+            if (mC) {
+                Real_CFill_Cmd = (CF_CmdFunc)method_getImplementation(mC);
+                method_setImplementation(mC, (IMP)Hook_CFill_Cmd);
+                printf("[FillChest] Command hook installed.\\n");
+            } else {
+                printf("[FillChest] Command method not found.\\n");
+            }
+            BH_CommandHookUnlock(hook_lock_fd);
+        }
         
         Method mT = class_getInstanceMethod(clsServer, sel_registerName("sendChatMessage:displayNotification:sendToClients:"));
         Real_CFill_Chat = (CF_ChatFunc)method_getImplementation(mT);
