@@ -19,7 +19,7 @@
 #define ISP_TARGET_ITEM   1043
 
 // --- IMP TYPES ---
-typedef id (*ISP_CmdFunc)(id, SEL, id, id);
+typedef void (*ISP_CmdFunc)(id, SEL, id, id);
 typedef void (*ISP_ChatFunc)(id, SEL, id, BOOL, id);
 typedef id (*ISP_PlaceFunc)(id, SEL, id, id, long long, id, id, unsigned char, id, id, id);
 typedef id (*ISP_SpawnFunc)(id, SEL, long long, int, int, int, id, id, BOOL, BOOL, id);
@@ -207,9 +207,9 @@ id Hook_ISP_ChestPlace(id self, SEL _cmd, id w, id dw, long long pos, id cache, 
     return ret;
 }
 
-id Hook_ISP_Cmd(id self, SEL _cmd, id cmdStr, id client) {
+void Hook_ISP_Cmd(id self, SEL _cmd, id cmdStr, id client) {
     const char* raw = ISP_CStr(cmdStr);
-    if (!raw) return Real_ISP_HandleCmd(self, _cmd, cmdStr, client);
+    if (!raw) { Real_ISP_HandleCmd(self, _cmd, cmdStr, client); return; }
     
     id pool = ISP_Pool();
     char buffer[256]; strncpy(buffer, raw, 255);
@@ -220,7 +220,7 @@ id Hook_ISP_Cmd(id self, SEL _cmd, id cmdStr, id client) {
 
     if (!isItem && !isBlock && !isDupe) {
         ISP_Drain(pool);
-        return Real_ISP_HandleCmd(self, _cmd, cmdStr, client);
+        Real_ISP_HandleCmd(self, _cmd, cmdStr, client); return;
     }
 
     id world = nil;
@@ -231,7 +231,7 @@ id Hook_ISP_Cmd(id self, SEL _cmd, id cmdStr, id client) {
     if (!dynWorld) {
         ISP_Chat(self, "[Error] World not initialized.");
         ISP_Drain(pool);
-        return nil;
+        return;
     }
 
     char *saveptr;
@@ -254,7 +254,7 @@ id Hook_ISP_Cmd(id self, SEL _cmd, id cmdStr, id client) {
         snprintf(msg, 128, "[Dupe] %s. (Get 1 Original + %d Copies)", g_ISP_DupeEnabled ? "ON" : "OFF", g_ISP_DupeCount);
         ISP_Chat(self, msg);
         ISP_Drain(pool);
-        return nil;
+        return;
     }
 
     // --- ITEM/BLOCK ---
@@ -266,7 +266,7 @@ id Hook_ISP_Cmd(id self, SEL _cmd, id cmdStr, id client) {
     if (!sID || !sPlayer) {
         ISP_Chat(self, "[Usage] /item <ID> <QTY> <CLIENT_NAME> [force]");
         ISP_Drain(pool);
-        return nil;
+        return;
     }
 
     id targetBH = ISP_FindBlockhead(dynWorld, sPlayer);
@@ -275,7 +275,7 @@ id Hook_ISP_Cmd(id self, SEL _cmd, id cmdStr, id client) {
         snprintf(err, 128, "[Error] Client '%s' not found.", sPlayer);
         ISP_Chat(self, err);
         ISP_Drain(pool);
-        return nil;
+        return;
     }
 
     int qty = sQty ? atoi(sQty) : 1;
@@ -297,7 +297,7 @@ id Hook_ISP_Cmd(id self, SEL _cmd, id cmdStr, id client) {
     ISP_Chat(self, successMsg);
 
     ISP_Drain(pool);
-    return nil;
+    return;
 }
 
 // --- INIT ---
