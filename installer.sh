@@ -34,7 +34,7 @@ TEMP_FILE="/tmp/blockheads_server171.tar.gz"
 SERVER_BINARY="blockheads_server171"
 
 # --- CONFIGURACION DE REPOSITORIO ---
-REPO_RAW_URL="https://raw.githubusercontent.com/noxthewildshadow/The-Blockheads-Server-BETA/main"
+REPO_RAW_URL="https://raw.githubusercontent.com/NovaDev404/blockheads-server-plugins/main"
 SERVER_MANAGER_URL="$REPO_RAW_URL/server_manager.sh"
 RANK_MANAGER_URL="$REPO_RAW_URL/rank_manager.sh"
 
@@ -126,6 +126,15 @@ download_server_files() {
         print_success "Rank manager downloaded successfully"
     else
         print_error "Failed to download rank manager"
+        return 1
+    fi
+
+    # Download the shared lock used to safely chain command hooks.
+    print_step "Downloading shared command-hook header..."
+    if wget --timeout=30 --tries=3 -O "command_hook_lock.h" "$REPO_RAW_URL/command_hook_lock.h" 2>/dev/null; then
+        print_success "Command-hook header downloaded successfully"
+    else
+        print_error "Failed to download command-hook header"
         return 1
     fi
 
@@ -273,7 +282,7 @@ fi
 # --- COMPILACIÓN Y LIMPIEZA AUTOMÁTICA ---
 print_step "[7/8] Compiling Security Patches and Mods (Organized)..."
 
-INC_FLAGS="-I/usr/include/GNUstep"
+INC_FLAGS="-I/usr/include/GNUstep -I$PWD"
 RUNTIME_H=$(find /usr/lib /usr/include -name runtime.h 2>/dev/null | grep "objc/runtime.h" | head -n 1)
 if [ -n "$RUNTIME_H" ]; then
     BASE_INC=$(dirname $(dirname "$RUNTIME_H"))
