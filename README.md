@@ -1,364 +1,179 @@
-## This repo is now maintained by NovaDev404
+## Maintained by NovaDev404
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/novadev404/bh-server-patches/main/scc.png" width="700">
 </p>
 
-## Introduction
+A complete, automated setup for running a **The Blockheads dedicated server** with native patches and mods. It handles dependencies, server binary setup, patch compilation, and server management, making deployment straightforward even with limited Linux experience.
 
-This repository provides a **complete, automated, and production-ready setup** for running a **The Blockheads dedicated server** with native and most stable patches & mods.
+Use it to host private or public worlds, or experiment with native C-based patches and mods.
 
-The goal of this project is to make server deployment **simple, stable, and extensible**, even for users with minimal Linux or server administration experience.  
-All critical steps — dependency installation, binary setup, patch compilation, and server management are handled automatically.
+## Requirements
 
-Whether you want to:
-- Host a private world for friends  
-- Run a public community server  
-- Experiment with native C-based mods and patches  
+- **OS:** Ubuntu 22.04 recommended
+- **Access:** Root or sudo privileges
+- **Tools:** `curl` (for the installer)
+- **RAM:** 2 GB minimum; 4 GB or more recommended, especially with mods
+- **Disk:** At least 25 GB free
 
-this setup gives you a solid, well-documented foundation to build on.
+## Installation
 
-## Prerequisites
+### 1. Connect to your server (VPS only)
 
-Before starting, make sure your system meets the following requirements:
-
-### System Requirements
-
-* **Operating System:**
-
-  * Ubuntu 22.04 recommended
-
-* **Access:**
-
-  * Root or sudo privileges are required
-
-* **Required Tools:**
-
-  * `curl` (used to download the installer)
-
-### Hardware
-
-* **RAM:**
-
-  * Minimum: 2 GB
-  * Recommended: 4 GB or more (especially when using mods)
-
-* **Disk Space:**
-
-  * At least 25 GB of free space
-
----
-
-## Installation – Step by Step
-
-Follow these steps in order.
-
----
-
-### 1. Connect to Your Server (VPS Only)
-
-If you are using a remote server (VPS or dedicated server), connect via SSH:
+Connect over SSH, or skip this step if working locally:
 
 ```bash
 ssh your_user@SERVER_IP_ADDRESS
 ```
 
-Skip this step if you are already working locally.
+### 2. Install curl
 
----
-
-### 2. Verify `curl` Is Installed
-
-Check if `curl` is available:
-
-```bash
-curl --version
-```
-
-If the command is not found, install it.
-
-**Debian / Ubuntu:**
+Check with `curl --version`. On Debian/Ubuntu, install it with:
 
 ```bash
 sudo apt update
 sudo apt install curl -y
 ```
 
----
-
-### 3. Run the Installer
-
-This command downloads and executes the full installer:
+### 3. Run the installer
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/NovaDev404/blockheads-server-plugins/main/installer.sh | sudo bash
 ```
 
-#### What the installer does automatically
+The installer automatically:
 
-1. Installs all required dependencies
-   (`clang`, `make`, `screen`, standard libraries, etc.)
+- Installs dependencies, including `clang`, `make`, `screen`, and standard libraries.
+- Downloads the official Blockheads server binary and fixes library compatibility issues.
+- Compiles C source files into `.so` shared libraries, which are dynamically loaded at runtime.
+- Organises patches and mods into:
 
-2. Downloads the official BlockHeads server binary
-   and fixes library compatibility issues
+  ```
+  patches/
+  ├── critical/
+  ├── optional/
+  └── mods/
+  ```
 
-3. Compiles all patches and mods
+Critical patches are always loaded. The Chat Command Bridge forwards in-game slash commands to the existing server command-hook chain while preserving the connected player's ID. Optional mods can be selected individually at startup.
 
-   * Raw `.c` source files are compiled into `.so` shared libraries
-   * These are dynamically loaded at runtime
+## Create and start a world
 
-4. Organizes everything into a clear structure:
-
-```
-patches/
-├── critical/
-├── optional/
-└── mods/
-```
-
-Critical patches are always loaded.
-The critical Chat Command Bridge forwards slash commands sent in-game to the existing server command-hook chain, preserving the connected player's ID.
-Optional mods are selected interactively at startup.
-
----
-
-### 4. Create Your First World
-
-After installation, create a world using the server binary:
+Create a world and follow the prompts:
 
 ```bash
 ./blockheads_server171 -n
 ```
 
-Follow the on-screen prompts to configure the world.
-
-When finished, **press `CTRL + C`** to exit back to the terminal.
-
-To list existing worlds:
+Press `CTRL + C` when finished. List existing worlds with:
 
 ```bash
 ./blockheads_server171 -l
 ```
 
----
-
-### 5. Start the Server (Interactive Mode)
-
-Start your world using the server manager:
+Start a world using the server manager:
 
 ```bash
 ./server_manager.sh start YourWorldID 12153
 ```
 
-* Replace `YourWorldID` with your actual world name
-* `12153` is the default port (you may change it)
+Replace `YourWorldID` with your world name. `12153` is the default port and can be changed.
 
-#### Interactive startup options
+During startup, choose whether to enable the **Rank Manager**:
 
-During startup, you will be prompted for:
+- `y`: Enable password-based authentication and ranks.
+- `n`: Run without external authentication (vanilla behaviour).
 
-1. **Rank Manager (Security & Authentication)**
+You can also enable or disable each available optional patch or mod. Critical security patches are always enabled.
 
-   * `y`: Enable password-based authentication and ranks
-   * `n`: Run without external authentication (vanilla behavior)
+### Connect in-game
 
-2. **Optional patches and mods**
+Open The Blockheads and connect to your server's IP address on port `12153`, or the port you selected.
 
-   * Each available module is listed
-   * You can enable or disable them individually
-   * **Critical security patches are always enabled automatically**
+## Patches and mods
 
----
+Patches are native C-based runtime modules stored in `patches/` and loaded as `.so` files.
 
-### 6. Connect From the Game
+### Critical patches (always enabled)
 
-Open The BlockHeads and connect using:
+- **`name_exploit`:** Blocks invalid or empty player names and known exploit strings.
+- **Chat Command Bridge:** Forwards in-game slash commands to the server's existing command-hook chain, preserving the connected player's ID.
 
-* **IP:** Your server’s IP address
-* **Port:** `12153` (or the port you selected)
+These critical patches cannot be disabled.
 
----
+### Optional mods (selected at startup)
 
-## Mods & Patch System
+| Module | Purpose |
+| --- | --- |
+| `ban_all_new_drops` | Prevents newly spawned items from dropping on the ground (anti-lag/anti-grief). |
+| `chest_dupe_plus_any_item` | Modifies chest behaviour for specific duplication mechanics. |
+| `fill_chest_with_any_id` | Admin tool for filling chests with specific item IDs. |
+| `mob_spawner` | Adds custom mob-spawning mechanics. |
+| `pause_server_world` | Allows the world state to be frozen. |
+| `place_banned_blocks` | Allows admins to place normally restricted blocks. |
+| `spawn_any_tree` | Adds custom tree-generation utilities. |
+| `freight_car_patch` / `portal_chest_patch` | Fixes or modifies item behaviour to prevent crashes or exploits. |
 
-This server supports **native C-based runtime patches**.
+## Server management
 
-All patches are stored in the `patches/` directory and loaded as `.so` modules.
+Use `server_manager.sh` to control servers:
 
----
+| Action | Command |
+| --- | --- |
+| Start a world | `./server_manager.sh start YourWorldID 12153` |
+| Stop a server and its Rank Manager, freeing the port | `./server_manager.sh stop 12153` |
+| Stop all running servers | `./server_manager.sh stop` |
+| Check server and Rank Manager status | `./server_manager.sh status 12153` |
 
-### Critical Patches (Always Enabled)
-
-* **`name_exploit`**
-  Prevents invalid player names, empty names, and known exploit strings.
-
-These patches are mandatory and cannot be disabled.
-
----
-
-### Optional Mods (Selectable at Startup)
-
-You can enable these per session:
-
-* **`ban_all_new_drops`**
-  Prevents newly spawned items from dropping on the ground
-  (anti-lag / anti-grief)
-
-* **`chest_dupe_plus_any_item`**
-  Modifies chest behavior for specific duplication mechanics
-
-* **`fill_chest_with_any_id`**
-  Admin tool to fill chests with specific item IDs
-
-* **`mob_spawner`**
-  Adds custom mob spawning mechanics
-
-* **`pause_server_world`**
-  Allows freezing the world state
-
-* **`place_banned_blocks`**
-  Allows admins to place normally restricted blocks
-
-* **`spawn_any_tree`**
-  Custom tree generation utilities
-
-* **`freight_car_patch` / `portal_chest_patch`**
-  Fixes or modifies item behavior to prevent crashes or exploits
-
----
-
-## Server Management
-
-All server control is handled via `server_manager.sh`.
-
----
-
-### Start a Server
-
-```bash
-./server_manager.sh start YourWorldID 12153
-```
-
----
-
-### Stop a Server Safely
-
-Stops the server, rank manager, and frees the port:
-
-```bash
-./server_manager.sh stop 12153
-```
-
-Stop all running servers:
-
-```bash
-./server_manager.sh stop
-```
-
----
-
-### Check Server Status
-
-```bash
-./server_manager.sh status 12153
-```
-
-Displays whether the server and rank manager are running.
-
----
-
-### View the Live Console
+View the live console:
 
 ```bash
 screen -r blockheads_server_12153
 ```
 
-Detach without stopping the server:
+Detach without stopping the server using `CTRL + A`, then `D`.
 
-```
-CTRL + A, then D
-```
+## Security and ranks
 
----
+When enabled at startup, `rank_manager.sh` runs in the background and provides:
 
-## Security & Rank System (Rank Manager)
+- IP-based player verification
+- Mandatory password registration
+- Automatic kicks for unverified players
+- Protection against identity spoofing
 
-If enabled during startup, `rank_manager.sh` runs in the background.
+### In-game player commands
 
-### Features
+Run these in player chat:
 
-* IP-based player verification
-* Mandatory password registration
-* Auto-kick for unverified players
-* Protection against identity spoofing
-
----
-
-### In-Game Player Commands
-
-* Register password:
-
-  ```
-  !psw YOUR_PASSWORD YOUR_PASSWORD
-  ```
-
-* Change password:
-
-  ```
-  !change_psw OLD_PASSWORD NEW_PASSWORD
-  ```
-
-* Verify after IP change:
-
-  ```
-  !ip_change YOUR_PASSWORD
-  ```
-
----
+| Action | Command |
+| --- | --- |
+| Register a password | `!psw YOUR_PASSWORD YOUR_PASSWORD` |
+| Change a password | `!change_psw OLD_PASSWORD NEW_PASSWORD` |
+| Verify after an IP change | `!ip_change YOUR_PASSWORD` |
 
 ### Where mod commands work
 
-Native mod commands are handled by the game's `BHServer` chat-command method.
-Enter them in the in-game player chat while connected to the server. They are
-not terminal commands in the Linux server console.
+Native mod commands are handled by the game's `BHServer` chat-command method. Enter them in **in-game player chat** while connected to the server; they are not Linux terminal commands and will not work in the server console.
 
 ## Troubleshooting
 
-### Port already in use
+**Port already in use**
 
-```bash
-./server_manager.sh stop PORT
-```
+Stop the server with `./server_manager.sh stop PORT`, or choose another port (for example, `12154`).
 
-Or choose another port (e.g. `12154`).
-
----
-
-### Permission denied
+**Permission denied**
 
 ```bash
 chmod +x server_manager.sh rank_manager.sh installer.sh
 ```
 
----
+**Mods not working or compilation errors**
 
-### Mods not working / Compilation errors
-
-* Ensure dependencies are installed:
-
-  ```bash
-  ./server_manager.sh install-deps
-  ```
-* Verify that `.so` files exist inside `patches/`
-* Check compilation output during installer execution
-
----
+- Install dependencies with `./server_manager.sh install-deps`.
+- Check that `.so` files exist inside `patches/`.
+- Review the compilation output during installer execution.
 
 ## Support
 
-Official Discord for updates and support:
-
-```
-https://discord.gg/9GfcnqUxx8
-```
-
+Join the [official Discord](https://discord.gg/9GfcnqUxx8) for updates and support.
