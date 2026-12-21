@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
+#include "command_hook_lock.h"
 
 // --- CONFIG ---
 #define TREE_SERVER_CLASS "BHServer"
@@ -250,9 +251,18 @@ static void* TREE_Init(void* arg) {
     
     Class clsSrv = objc_getClass(TREE_SERVER_CLASS);
     if (clsSrv) {
-        Method mC = class_getInstanceMethod(clsSrv, sel_registerName("handleCommand:issueClient:"));
-        Real_TREE_Cmd = (TREE_CmdFunc)method_getImplementation(mC);
-        method_setImplementation(mC, (IMP)Hook_TREE_Cmd);
+        int hook_lock_fd = BH_CommandHookLock();
+        if (hook_lock_fd >= 0) {
+            Method mC = class_getInstanceMethod(clsSrv, sel_registerName("handleCommand:issueClient:"));
+            if (mC) {
+                Real_TREE_Cmd = (TREE_CmdFunc)method_getImplementation(mC);
+                method_setImplementation(mC, (IMP)Hook_TREE_Cmd);
+                printf("[SpawnTree] Command hook installed.\\n");
+            } else {
+                printf("[SpawnTree] Command method not found.\\n");
+            }
+            BH_CommandHookUnlock(hook_lock_fd);
+        }
         
         Method mT = class_getInstanceMethod(clsSrv, sel_registerName("sendChatMessage:displayNotification:sendToClients:"));
         Real_TREE_Chat = (TREE_ChatFunc)method_getImplementation(mT);
