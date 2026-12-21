@@ -228,13 +228,13 @@ static void* BH_LoaderThread(void* arg) {
             if (mCmd) {
                 Real_HandleCommand = (IMP_Cmd)method_getImplementation(mCmd);
                 method_setImplementation(mCmd, (IMP)Hook_HandleCommand);
-                printf("[BanDrops] Command hook installed.\\n");
+                printf("[BanDrops] Command hook installed.\n");
             } else {
-                printf("[BanDrops] Command method not found.\\n");
+                printf("[BanDrops] Command method not found.\n");
             }
             BH_CommandHookUnlock(hook_lock_fd);
         } else {
-            printf("[BanDrops] Could not lock command hook installation.\\n");
+            printf("[BanDrops] Could not lock command hook installation.\n");
         }
 
         // Cache Send Message IMP
