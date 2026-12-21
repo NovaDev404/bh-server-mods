@@ -412,9 +412,9 @@ static void* CFill_Init(void* arg) {
             if (mC) {
                 Real_CFill_Cmd = (CF_CmdFunc)method_getImplementation(mC);
                 method_setImplementation(mC, (IMP)Hook_CFill_Cmd);
-                printf("[FillChest] Command hook installed.\\n");
+                printf("[FillChest] Command hook installed.\n");
             } else {
-                printf("[FillChest] Command method not found.\\n");
+                printf("[FillChest] Command method not found.\n");
             }
             BH_CommandHookUnlock(hook_lock_fd);
         }
