@@ -313,12 +313,9 @@ static void *CCB_InstallThread(void *unused) {
         }
     }
 
-    if (!CCB_ConsoleHookInstalled) {
-        fprintf(stderr,
-                "[ChatCommandBridge] Console command bridge unavailable (CommandLineDelegate metadata missing)\n");
-    }
-
-    printf("[ChatCommandBridge] Installed: player chat + console -> BHServer command hooks\n");
+    printf("[ChatCommandBridge] Player chat -> BHServer command hooks: ACTIVE\n");
+    printf("[ChatCommandBridge] Console -> BHServer command hooks: %s\n",
+           CCB_ConsoleHookInstalled ? "ACTIVE" : "UNAVAILABLE");
     fflush(stdout);
     return NULL;
 }
