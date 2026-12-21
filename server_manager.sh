@@ -240,7 +240,7 @@ start_server() {
     
     # Construir variable LD_PRELOAD
     if [ -n "$PATCH_LIST" ]; then
-        PRELOAD_STR="LD_PRELOAD=\"$PATCH_LIST\""
+        PRELOAD_STR="$PATCH_LIST"
         print_status "Patches Loaded."
     fi
 
@@ -320,7 +320,7 @@ $BH_MODE_VAR
 $WORLD_SIZE_VARS
 while true; do
     echo "[\$(date '+%Y-%m-%d %H:%M:%S')] Starting server..."
-    $PRELOAD_STR ./blockheads_server171 -o '$world_id' -p $port 2>&1 | tee -a '$log_file'
+    LD_PRELOAD='$PRELOAD_STR' ./blockheads_server171 -o '$world_id' -p $port 2>&1 | tee -a '$log_file'
     if [ \${PIPESTATUS[0]} -eq 0 ]; then
         echo "[\$(date '+%Y-%m-%d %H:%M:%S')] Server closed normally"
     else
