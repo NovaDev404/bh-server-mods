@@ -20,7 +20,7 @@
 
 // --- IMP TYPES ---
 typedef void (*OMNI_FillFunc)(id, SEL, void*, long long, int, uint16_t, uint16_t, id, id, id, id);
-typedef id (*OMNI_CmdFunc)(id, SEL, id, id);
+typedef void (*OMNI_CmdFunc)(id, SEL, id, id);
 typedef void (*OMNI_ChatFunc)(id, SEL, id, BOOL, id);
 
 typedef id (*OMNI_AllocFunc)(id, SEL);
@@ -200,9 +200,9 @@ void Hook_OMNI_Fill(id self, SEL _cmd, void* tile, long long pos, int type, uint
     }
 }
 
-id Hook_OMNI_Cmd(id self, SEL _cmd, id cmdStr, id client) {
+void Hook_OMNI_Cmd(id self, SEL _cmd, id cmdStr, id client) {
     const char* raw = OMNI_CStr(cmdStr);
-    if (!raw) return Real_OMNI_Cmd(self, _cmd, cmdStr, client);
+    if (!raw) { Real_OMNI_Cmd(self, _cmd, cmdStr, client); return; }
     
     id pool = OMNI_Pool();
     char buf[256]; strncpy(buf, raw, 255);
@@ -219,14 +219,14 @@ id Hook_OMNI_Cmd(id self, SEL _cmd, id cmdStr, id client) {
                 OMNI_Msg(self, "[Usage] /place <ID/Name>");
             }
             OMNI_Drain(pool);
-            return nil;
+            return;
         }
         
         if (strcasecmp(arg, "off") == 0) {
             g_OMNI_Mode = 0;
             OMNI_Msg(self, "[Omni] Place Mode OFF.");
             OMNI_Drain(pool);
-            return nil;
+            return;
         }
         
         g_OMNI_TargetID = OMNI_ParseID(arg, &g_OMNI_IsContent);
@@ -241,7 +241,7 @@ id Hook_OMNI_Cmd(id self, SEL _cmd, id cmdStr, id client) {
         }
         
         OMNI_Drain(pool);
-        return nil;
+        return;
     }
     
     // --- /WALL ---
@@ -254,14 +254,14 @@ id Hook_OMNI_Cmd(id self, SEL _cmd, id cmdStr, id client) {
                 OMNI_Msg(self, "[Usage] /wall <ID/Name>");
             }
             OMNI_Drain(pool);
-            return nil;
+            return;
         }
         
         if (strcasecmp(arg, "off") == 0) {
             g_OMNI_Mode = 0;
             OMNI_Msg(self, "[Omni] Wall Mode OFF.");
             OMNI_Drain(pool);
-            return nil;
+            return;
         }
         
         bool dummy;
@@ -275,11 +275,11 @@ id Hook_OMNI_Cmd(id self, SEL _cmd, id cmdStr, id client) {
             OMNI_Msg(self, "[Omni] Invalid Block.");
         }
         OMNI_Drain(pool);
-        return nil;
+        return;
     }
     
     OMNI_Drain(pool);
-    return Real_OMNI_Cmd(self, _cmd, cmdStr, client);
+    Real_OMNI_Cmd(self, _cmd, cmdStr, client); return;
 }
 
 // --- INIT ---
