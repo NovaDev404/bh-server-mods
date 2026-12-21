@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
+#include "command_hook_lock.h"
 
 // --- CONFIG ---
 #define PAUSE_SERVER_CLASS "BHServer"
@@ -109,9 +110,18 @@ static void* PAUSE_Init(void* arg) {
     
     Class clsSrv = objc_getClass(PAUSE_SERVER_CLASS);
     if (clsSrv) {
-        Method mC = class_getInstanceMethod(clsSrv, sel_registerName("handleCommand:issueClient:"));
-        Real_PAUSE_HandleCmd = (PAUSE_CmdFunc)method_getImplementation(mC);
-        method_setImplementation(mC, (IMP)Hook_PAUSE_Cmd);
+        int hook_lock_fd = BH_CommandHookLock();
+        if (hook_lock_fd >= 0) {
+            Method mC = class_getInstanceMethod(clsSrv, sel_registerName("handleCommand:issueClient:"));
+            if (mC) {
+                Real_PAUSE_HandleCmd = (PAUSE_CmdFunc)method_getImplementation(mC);
+                method_setImplementation(mC, (IMP)Hook_PAUSE_Cmd);
+                printf("[PauseWorld] Command hook installed.\\n");
+            } else {
+                printf("[PauseWorld] Command method not found.\\n");
+            }
+            BH_CommandHookUnlock(hook_lock_fd);
+        }
         
         Method mT = class_getInstanceMethod(clsSrv, sel_registerName("sendChatMessage:displayNotification:sendToClients:"));
         Real_PAUSE_SendChat = (PAUSE_ChatFunc)method_getImplementation(mT);
