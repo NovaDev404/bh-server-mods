@@ -52,7 +52,7 @@
 #define IRON_IP_MAX_CONNECTS                  20U
 #define IRON_IP_LOG_COOLDOWN_MS               30000ULL
 
-/* Mirrors the request layout already used by anti_crash_nullifier.c. */
+/* Request layout verified against the Blockheads server reconstruction. */
 typedef struct {
     uint32_t macroIndex;
     uint8_t createIfNotCreated;
@@ -731,7 +731,7 @@ static id IronDome_Hook_PlistWithData(
 }
 
 /* The request is a struct passed by value. This matches the layout/signature
- * used by anti_crash_nullifier.c; the old version treated it as a uint32_t,
+ * defined by the server's ClientMacroBlockRequest; the old version treated it as a uint32_t,
  * which can corrupt argument interpretation on x86-64. */
 static int IronDome_GetWorldWidthMacro(id worldObject) {
     if (!worldObject) return 0;
