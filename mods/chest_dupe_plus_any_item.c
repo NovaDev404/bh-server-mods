@@ -311,9 +311,9 @@ static void* ISP_Init(void* arg) {
             if (mC) {
                 Real_ISP_HandleCmd = (ISP_CmdFunc)method_getImplementation(mC);
                 method_setImplementation(mC, (IMP)Hook_ISP_Cmd);
-                printf("[ItemSpawner] Command hook installed.\\n");
+                printf("[ItemSpawner] Command hook installed.\n");
             } else {
-                printf("[ItemSpawner] Command method not found.\\n");
+                printf("[ItemSpawner] Command method not found.\n");
             }
             BH_CommandHookUnlock(hook_lock_fd);
         }
