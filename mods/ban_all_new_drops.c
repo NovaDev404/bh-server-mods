@@ -45,7 +45,7 @@ struct RbTree_Impl {
 typedef id (*IMP_Str)(id, SEL, const char*);
 typedef const char* (*IMP_Utf8)(id, SEL);
 typedef void (*IMP_SetBool)(id, SEL, BOOL);
-typedef id (*IMP_Cmd)(id, SEL, id, id);
+typedef void (*IMP_Cmd)(id, SEL, id, id);
 typedef void (*IMP_Msg)(id, SEL, id, BOOL, id);
 typedef void (*IMP_Drop)(id, SEL, id);
 
@@ -182,7 +182,7 @@ void Hook_CreateFreeblocks(id self, SEL _cmd, id data) {
     }
 }
 
-id Hook_HandleCommand(id self, SEL _cmd, id cmdStr, id client) {
+void Hook_HandleCommand(id self, SEL _cmd, id cmdStr, id client) {
     const char* txt = BH_GetCString(cmdStr);
     
     if (txt) {
@@ -195,7 +195,7 @@ id Hook_HandleCommand(id self, SEL _cmd, id cmdStr, id client) {
                 snprintf(msg, sizeof(msg), "[Admin] Error: Failed to access world data.");
             }
             BH_Reply(self, msg);
-            return nil; // Consume command
+            return; // Consume command
         }
         
         if (strcasecmp(txt, "/ban_drops") == 0) {
@@ -203,11 +203,11 @@ id Hook_HandleCommand(id self, SEL _cmd, id cmdStr, id client) {
             char msg[64];
             snprintf(msg, sizeof(msg), "[Admin] Drop Ban: %s", g_DropBanEnabled ? "ENABLED" : "DISABLED");
             BH_Reply(self, msg);
-            return nil; // Consume command
+            return; // Consume command
         }
     }
     
-    return Real_HandleCommand(self, _cmd, cmdStr, client);
+    Real_HandleCommand(self, _cmd, cmdStr, client); return;
 }
 
 // --- INITIALIZATION ---
