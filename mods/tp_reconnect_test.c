@@ -39,7 +39,8 @@ typedef unsigned long (*TPT_CountIMP)(id, SEL);
 typedef id (*TPT_ObjectAtIndexIMP)(id, SEL, unsigned long);
 typedef unsigned char (*TPT_BoolArgIMP)(id, SEL, id);
 typedef void (*TPT_VoidObjectIMP)(id, SEL, id);
-typedef void (*TPT_TeleportIMP)(id, SEL, uint64_t);
+typedef void (*TPT_TeleportIMP)(id, SEL, TPT_IntPair);
+typedef long (*TPT_CompareIMP)(id, SEL, id);
 typedef void (*TPT_VoidIMP)(id, SEL);
 typedef id (*TPT_StringFactoryIMP)(id, SEL, const char *);
 typedef const char *(*TPT_UTF8IMP)(id, SEL);
@@ -171,6 +172,52 @@ static id TPT_FindActiveBlockhead(id dynamicWorld, id clientID) {
     return firstMatch;
 }
 
+static id TPT_FindBlockheadByName(id dynamicWorld, const char *name) {
+    if (!dynamicWorld || !name || !*name) return nil;
+
+    id blockheads = TPT_ObjectIvar(dynamicWorld, "netBlockheads");
+    if (!blockheads) return nil;
+
+    id wanted = TPT_String(name);
+    if (!wanted) return nil;
+
+    SEL countSel = sel_registerName("count");
+    SEL indexSel = sel_registerName("objectAtIndex:");
+    SEL compareSel = sel_registerName("caseInsensitiveCompare:");
+    IMP countImp = objc_msg_lookup(blockheads, countSel);
+    IMP indexImp = objc_msg_lookup(blockheads, indexSel);
+    if (!countImp || !indexImp) return nil;
+
+    unsigned long count = ((TPT_CountIMP)countImp)(blockheads, countSel);
+    id firstMatch = nil;
+
+    for (unsigned long i = 0; i < count; i++) {
+        id blockhead = ((TPT_ObjectAtIndexIMP)indexImp)(blockheads, indexSel, i);
+        id playerName = TPT_ObjectIvar(blockhead, "clientName");
+        if (!playerName) continue;
+
+        IMP compareImp = objc_msg_lookup(playerName, compareSel);
+        if (!compareImp ||
+            ((TPT_CompareIMP)compareImp)(playerName, compareSel, wanted) != 0) {
+            continue;
+        }
+
+        if (!firstMatch) firstMatch = blockhead;
+
+        Ivar activeIvar = class_getInstanceVariable(
+            object_getClass(blockhead),
+            "isCurrentlyActiveBlockheadAccordingToNetData"
+        );
+        if (activeIvar) {
+            unsigned char active =
+                *((unsigned char *)blockhead + ivar_getOffset(activeIvar));
+            if (active) return blockhead;
+        }
+    }
+
+    return firstMatch;
+}
+
 static id TPT_PlayerNameForID(id server, id clientID) {
     if (!server || !clientID) return nil;
 
@@ -239,16 +286,32 @@ static void TPT_SendMessage(id server, const char *message) {
     }
 }
 
-static bool TPT_CallNativeTeleport(id blockhead, uint64_t position) {
+static bool TPT_CallNativeTeleport(id blockhead, uint64_t packedPosition) {
     if (!blockhead) return false;
 
     SEL sel = sel_registerName("teleportToPos:");
     Method method = class_getInstanceMethod(object_getClass(blockhead), sel);
-    if (!method) return false;
+    if (!method) {
+        fprintf(stderr, "[TPReconnectTest] Blockhead.teleportToPos: method not found on %s.\n",
+                class_getName(object_getClass(blockhead)));
+        return false;
+    }
 
     IMP imp = method_getImplementation(method);
     if (!imp) return false;
 
+    /*
+     * The game represents tile positions as IntPair { int x; int y; }.
+     * Pass the native structure type rather than relying on a packed integer
+     * having an identical calling convention.
+     */
+    TPT_IntPair position = {
+        (int32_t)(uint32_t)(packedPosition & UINT64_C(0xffffffff)),
+        (int32_t)(uint32_t)(packedPosition >> 32)
+    };
+
+    fprintf(stderr, "[TPReconnectTest] Calling teleportToPos: (%d, %d).\n",
+            position.x, position.y);
     ((TPT_TeleportIMP)imp)(blockhead, sel, position);
     return true;
 }
@@ -373,6 +436,8 @@ static void TPT_HandleCommand(id self, SEL command, id commandString, id clientI
         return;
     }
 
+    fprintf(stderr, "[TPReconnectTest] Received test command: %s\n", raw);
+
     id pool = TPT_CreatePool();
     if (!clientID) {
         TPT_SendMessage(self, "[TP Test] Run this command in-game as a player.");
@@ -382,9 +447,24 @@ static void TPT_HandleCommand(id self, SEL command, id commandString, id clientI
 
     id world = TPT_GetWorld(self);
     id dynamicWorld = TPT_GetDynamicWorld(world);
+    id aliasObject = TPT_PlayerNameForID(self, clientID);
     id blockhead = TPT_FindActiveBlockhead(dynamicWorld, clientID);
 
+    /*
+     * The server's client IDs and Blockhead client IDs are not guaranteed to
+     * have identical representations for every player/session. Match the
+     * established mob-spawner/teleportation behaviour and fall back to alias.
+     */
+    if (!blockhead && aliasObject) {
+        const char *alias = TPT_UTF8(aliasObject);
+        if (alias && *alias) {
+            fprintf(stderr, "[TPReconnectTest] Client-ID lookup missed; trying player name '%s'.\n", alias);
+            blockhead = TPT_FindBlockheadByName(dynamicWorld, alias);
+        }
+    }
+
     if (!blockhead) {
+        fprintf(stderr, "[TPReconnectTest] Could not resolve sender Blockhead from client ID.\n");
         TPT_SendMessage(self, "[TP Test] Could not find your active Blockhead.");
         TPT_DrainPool(pool);
         return;
@@ -392,18 +472,20 @@ static void TPT_HandleCommand(id self, SEL command, id commandString, id clientI
 
     uint64_t spawnPosition = 0;
     if (!TPT_GetSpawnPosition(world, &spawnPosition)) {
+        fprintf(stderr, "[TPReconnectTest] Could not read World.startPortalPos.\n");
         TPT_SendMessage(self, "[TP Test] World's starting portal position unavailable.");
         TPT_DrainPool(pool);
         return;
     }
 
-    id aliasObject = TPT_PlayerNameForID(self, clientID);
     const char *playerName = TPT_UTF8(aliasObject);
     if (!playerName || !*playerName) {
         playerName = TPT_UTF8(TPT_ObjectIvar(blockhead, "clientName"));
     }
 
     if (noReconnect) {
+        fprintf(stderr, "[TPReconnectTest] Running no-reconnect test for %s.\n",
+                playerName && *playerName ? playerName : "unknown player");
         if (!TPT_CallNativeTeleport(blockhead, spawnPosition)) {
             TPT_SendMessage(self, "[TP Test] Blockhead.teleportToPos: was unavailable.");
         } else {
@@ -415,6 +497,8 @@ static void TPT_HandleCommand(id self, SEL command, id commandString, id clientI
         return;
     }
 
+    fprintf(stderr, "[TPReconnectTest] Running reconnect test for %s.\n",
+            playerName && *playerName ? playerName : "unknown player");
     if (!TPT_QueueReconnect(self, world, blockhead, clientID,
                             spawnPosition, playerName)) {
         TPT_SendMessage(self, "[TP Test] Could not start the reconnect test.");

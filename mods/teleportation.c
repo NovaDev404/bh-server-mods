@@ -499,7 +499,9 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
      * Forward them through the hook chain regardless of module load order.
      */
     if (TP_IsReconnectTestCommand(raw)) {
+        fprintf(stderr, "[Teleportation] Forwarding test command to TP reconnect test: %s\\n", raw);
         if (TP_RealCommand) TP_RealCommand(self, command, commandString, clientID);
+        else fprintf(stderr, "[Teleportation] No previous command hook to receive test command.\\n");
         return;
     }
 
