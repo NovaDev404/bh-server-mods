@@ -118,6 +118,7 @@ patches/
 ```
 
 Critical patches are always loaded.
+The critical Chat Command Bridge forwards slash commands sent in-game to the existing server command-hook chain, preserving the connected player's ID.
 Optional mods are selected interactively at startup.
 
 ---
