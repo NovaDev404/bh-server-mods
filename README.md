@@ -154,7 +154,7 @@ Run these in player chat:
 
 ### Where mod commands work
 
-Native mod commands are handled by the server's `BHServer` command chain. They work in **in-game player chat** and in the server's interactive console (stdin). Prefix console commands with `/`, for example `/pause` or `/tree diamond`. Console commands run with server-owner authority; ordinary console text continues through the original console input handler.
+Native mod commands are handled by the server's `BHServer` command chain. They work in **in-game player chat** and in the server's interactive console (stdin). Prefix console commands with `/`, for example `/pause` or `/tree diamond`. The server's native console-input handler forwards slash commands to `handleCommand:issueClient:` with no issuing player, so the installed mod hooks receive them with console/owner authority.
 
 ## Troubleshooting
 
