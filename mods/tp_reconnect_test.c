@@ -3,8 +3,8 @@
  *
  * Test commands:
  *   /tp noReconnect  Calls Blockhead.teleportToPos: without disconnecting.
- *   /tp reconnect    Calls Blockhead.teleportToPos:, saves the world, then
- *                    disconnects the player five seconds later.
+ *   /tp reconnect    Calls Blockhead.teleportToPos:, saves the Blockheads, then
+ *                    disconnects the player five seconds later on the server run loop.
  *
  * Both commands teleport the sender's active Blockhead to World.startPortalPos.
  * This is intentionally a separate test module. The main teleportation mod
@@ -337,7 +337,7 @@ static bool TPT_CallNativeTeleport(id blockhead, uint64_t packedPosition) {
 
 static bool TPT_SaveBlockheads(id dynamicWorld) {
     if (!dynamicWorld) {
-        fprintf(stderr, "[TPReconnectTest] Cannot save Blockheads: DynamicWorld is null.\\n");
+        fprintf(stderr, "[TPReconnectTest] Cannot save Blockheads: DynamicWorld is null.\n");
         return false;
     }
 
@@ -345,7 +345,7 @@ static bool TPT_SaveBlockheads(id dynamicWorld) {
     Method method = class_getInstanceMethod(object_getClass(dynamicWorld), sel);
     if (!method) {
         fprintf(stderr,
-                "[TPReconnectTest] DynamicWorld.saveBlockheads is unavailable on %s.\\n",
+                "[TPReconnectTest] DynamicWorld.saveBlockheads is unavailable on %s.\n",
                 class_getName(object_getClass(dynamicWorld)));
         return false;
     }
@@ -354,14 +354,14 @@ static bool TPT_SaveBlockheads(id dynamicWorld) {
     if (method_getNumberOfArguments(method) != 2 ||
         !encoding || encoding[0] != 'v') {
         fprintf(stderr,
-                "[TPReconnectTest] Unexpected saveBlockheads signature: %s.\\n",
+                "[TPReconnectTest] Unexpected saveBlockheads signature: %s.\n",
                 encoding ? encoding : "unknown");
         return false;
     }
 
     ((TPT_VoidIMP)method_getImplementation(method))(dynamicWorld, sel);
     fprintf(stderr,
-            "[TPReconnectTest] Called DynamicWorld.saveBlockheads on %p.\\n",
+            "[TPReconnectTest] Called DynamicWorld.saveBlockheads on %p.\n",
             dynamicWorld);
     return true;
 }
@@ -373,7 +373,7 @@ static bool TPT_SendNetUpdate(id dynamicWorld, id blockhead) {
     Method method = class_getInstanceMethod(object_getClass(dynamicWorld), sel);
     if (!method) {
         fprintf(stderr,
-                "[TPReconnectTest] DynamicWorld.sendNetDataIfNeededForObject:isCreation: is unavailable.\\n");
+                "[TPReconnectTest] DynamicWorld.sendNetDataIfNeededForObject:isCreation: is unavailable.\n");
         return false;
     }
 
@@ -389,7 +389,7 @@ static bool TPT_SendNetUpdate(id dynamicWorld, id blockhead) {
                   creationType[0] == 'B');
 
     fprintf(stderr,
-            "[TPReconnectTest] Network-send method encoding=%s valid=%d.\\n",
+            "[TPReconnectTest] Network-send method encoding=%s valid=%d.\n",
             encoding ? encoding : "unknown", valid ? 1 : 0);
 
     free(returnType);
@@ -404,7 +404,7 @@ static bool TPT_SendNetUpdate(id dynamicWorld, id blockhead) {
     );
 
     fprintf(stderr,
-            "[TPReconnectTest] Requested normal network update for Blockhead %p.\\n",
+            "[TPReconnectTest] Requested normal network update for Blockhead %p.\n",
             blockhead);
     return true;
 }
@@ -421,33 +421,70 @@ static bool TPT_DisconnectForReconnect(id server, id clientID) {
 }
 
 /*
- * This function is called directly from BHServer's command handler.
- * The native disconnect routine performs its own disconnect handling, so do
- * not sleep on a detached pthread and call network code from that thread.
+ * performSelector:withObject:afterDelay: schedules this callback on the
+ * current thread's run loop. Commands arrive on the server thread, so the
+ * eventual disconnect stays on the thread allowed to perform network sends.
  */
+static void TPT_DisconnectAfterDelay(id server, SEL selector, id clientID) {
+    (void)selector;
+    fprintf(stderr,
+            "[TPReconnectTest] Five-second timer fired; disconnecting on the server thread.\n");
+
+    if (!TPT_DisconnectForReconnect(server, clientID)) {
+        TPT_SendMessage(server,
+            "[TP Test] Delayed native disconnect failed; teleport was saved but you remain connected.");
+        fprintf(stderr,
+                "[TPReconnectTest] Delayed native disconnect method unavailable.\n");
+    }
+}
+
 static bool TPT_QueueReconnect(id server, id clientID,
                                const char *playerName) {
     if (!server || !clientID) return false;
 
-    char message[220];
-    snprintf(message, sizeof(message),
-             "[TP Test] Spawn position saved for %s. Requesting native disconnect for the reconnect test.",
-             playerName && *playerName ? playerName : "Player");
-    TPT_SendMessage(server, message);
+    Class serverClass = object_getClass(server);
+    SEL callbackSel = sel_registerName("tpt_disconnectAfterReconnectDelay:");
+    Method callbackMethod = class_getInstanceMethod(serverClass, callbackSel);
+    if (!callbackMethod) {
+        if (!class_addMethod(serverClass, callbackSel,
+                             (IMP)TPT_DisconnectAfterDelay, "v@:@")) {
+            fprintf(stderr,
+                    "[TPReconnectTest] Could not install delayed-disconnect callback.\n");
+            return false;
+        }
+        callbackMethod = class_getInstanceMethod(serverClass, callbackSel);
+    }
 
-    fprintf(stderr,
-            "[TPReconnectTest] Requesting native disconnect on the server command thread.\n");
-
-    if (!TPT_DisconnectForReconnect(server, clientID)) {
-        TPT_SendMessage(server,
-            "[TP Test] Native disconnect method unavailable; position was saved but you remain connected.");
+    SEL performSel = sel_registerName("performSelector:withObject:afterDelay:");
+    Method performMethod = class_getInstanceMethod(serverClass, performSel);
+    if (!callbackMethod || !performMethod ||
+        method_getNumberOfArguments(performMethod) != 5) {
         fprintf(stderr,
-                "[TPReconnectTest] Native disconnect method unavailable.\n");
+                "[TPReconnectTest] NSObject delayed-selector API is unavailable.\n");
         return false;
     }
 
+    const char *performEncoding = method_getTypeEncoding(performMethod);
+    if (!performEncoding || performEncoding[0] != 'v') {
+        fprintf(stderr,
+                "[TPReconnectTest] Unexpected delayed-selector encoding: %s.\n",
+                performEncoding ? performEncoding : "unknown");
+        return false;
+    }
+
+    char message[220];
+    snprintf(message, sizeof(message),
+             "[TP Test] Spawn position saved for %s. Disconnecting in 5 seconds; rejoin to test persistence.",
+             playerName && *playerName ? playerName : "Player");
+    TPT_SendMessage(server, message);
+
+    typedef void (*TPT_PerformAfterDelayIMP)(id, SEL, SEL, id, double);
+    ((TPT_PerformAfterDelayIMP)method_getImplementation(performMethod))(
+        server, performSel, callbackSel, clientID, 5.0
+    );
+
     fprintf(stderr,
-            "[TPReconnectTest] Native disconnect request issued on the server command thread.\n");
+            "[TPReconnectTest] Scheduled native disconnect in 5 seconds on the server run loop.\n");
     return true;
 }
 
@@ -563,7 +600,7 @@ static void TPT_HandleCommand(id self, SEL command, id commandString, id clientI
     bool netUpdated = TPT_SendNetUpdate(dynamicWorld, blockhead);
     bool saved = TPT_SaveBlockheads(dynamicWorld);
     fprintf(stderr,
-            "[TPReconnectTest] Verified destination (%d, %d); network update=%d save=%d; scheduling disconnect.\\n",
+            "[TPReconnectTest] Verified destination (%d, %d); network update=%d save=%d; scheduling disconnect.\n",
             (int32_t)(uint32_t)(spawnPosition & UINT64_C(0xffffffff)),
             (int32_t)(uint32_t)(spawnPosition >> 32),
             netUpdated ? 1 : 0,
