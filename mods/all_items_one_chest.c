@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
+#include "command_hook_lock.h"
 
 // --- CONFIG ---
 #define ZOD_SERVER_CLASS   "BHServer"
@@ -175,9 +176,21 @@ static void* ZOD_Loader(void* arg) {
     Class srv = objc_getClass(ZOD_SERVER_CLASS);
     Class cht = objc_getClass(ZOD_CHEST_CLASS);
     if (srv && cht) {
-        SEL sC = sel_registerName("handleCommand:issueClient:");
-        ZOD_Real_Cmd = (ZOD_Cmd_IMP)method_getImplementation(class_getInstanceMethod(srv, sC));
-        method_setImplementation(class_getInstanceMethod(srv, sC), (IMP)ZOD_Cmd);
+        int hook_lock_fd = BH_CommandHookLock();
+        if (hook_lock_fd >= 0) {
+            SEL sC = sel_registerName("handleCommand:issueClient:");
+            Method mC = class_getInstanceMethod(srv, sC);
+            if (mC) {
+                ZOD_Real_Cmd = (ZOD_Cmd_IMP)method_getImplementation(mC);
+                method_setImplementation(mC, (IMP)ZOD_Cmd);
+                printf("[GODCHEST] Command hook installed.\\n");
+            } else {
+                printf("[GODCHEST] Command method not found.\\n");
+            }
+            BH_CommandHookUnlock(hook_lock_fd);
+        } else {
+            printf("[GODCHEST] Could not lock command hook installation.\\n");
+        }
         
         SEL sM = sel_registerName("sendChatMessage:displayNotification:sendToClients:");
         ZOD_Real_Chat = (ZOD_Chat_IMP)method_getImplementation(class_getInstanceMethod(srv, sM));
