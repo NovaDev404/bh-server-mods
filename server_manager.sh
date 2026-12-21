@@ -238,8 +238,34 @@ start_server() {
         print_warning "Patches directory '$PATCHES_DIR' not found. No patches loaded."
     fi
     
-    # Construir variable LD_PRELOAD
+    # ELF preload constructors run in reverse order of the preload list.
+    # IronDome must initialise before NameGuard and any other plugin starts a
+    # worker thread, so place anti_dos_attacks.so LAST in LD_PRELOAD.
     if [ -n "$PATCH_LIST" ]; then
+        local IRON_DOME_PRELOAD=""
+        local ORDERED_PATCH_LIST=""
+        local preload_path
+        local -a preload_paths=()
+
+        IFS=':' read -r -a preload_paths <<< "$PATCH_LIST"
+        for preload_path in "${preload_paths[@]}"; do
+            if [[ "$(basename "$preload_path")" == "anti_dos_attacks.so" ]]; then
+                IRON_DOME_PRELOAD="$preload_path"
+            elif [ -z "$ORDERED_PATCH_LIST" ]; then
+                ORDERED_PATCH_LIST="$preload_path"
+            else
+                ORDERED_PATCH_LIST="$ORDERED_PATCH_LIST:$preload_path"
+            fi
+        done
+
+        if [ -n "$IRON_DOME_PRELOAD" ]; then
+            if [ -n "$ORDERED_PATCH_LIST" ]; then
+                PATCH_LIST="$ORDERED_PATCH_LIST:$IRON_DOME_PRELOAD"
+            else
+                PATCH_LIST="$IRON_DOME_PRELOAD"
+            fi
+        fi
+
         PRELOAD_STR="$PATCH_LIST"
         print_status "Patches Loaded."
     fi
