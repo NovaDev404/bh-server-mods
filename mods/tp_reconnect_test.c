@@ -130,7 +130,7 @@ static bool TPT_IsActiveBlockhead(id blockhead) {
     Method method = class_getInstanceMethod(object_getClass(blockhead), sel);
     if (!method) {
         fprintf(stderr,
-                "[TPReconnectTest] Active-blockhead getter unavailable on %s.\\n",
+                "[TPReconnectTest] Active-blockhead getter unavailable on %s.\n",
                 class_getName(object_getClass(blockhead)));
         return false;
     }
@@ -162,7 +162,7 @@ static id TPT_FindActiveBlockhead(id dynamicWorld, id clientID) {
 
         bool active = TPT_IsActiveBlockhead(blockhead);
         fprintf(stderr,
-                "[TPReconnectTest] Client-ID candidate %p active=%d.\\n",
+                "[TPReconnectTest] Client-ID candidate %p active=%d.\n",
                 blockhead, active ? 1 : 0);
         if (active) return blockhead;
     }
@@ -203,7 +203,7 @@ static id TPT_FindBlockheadByName(id dynamicWorld, const char *name) {
 
         bool active = TPT_IsActiveBlockhead(blockhead);
         fprintf(stderr,
-                "[TPReconnectTest] Name candidate '%s' %p active=%d.\\n",
+                "[TPReconnectTest] Name candidate '%s' %p active=%d.\n",
                 name, blockhead, active ? 1 : 0);
         if (active) return blockhead;
     }
@@ -295,7 +295,7 @@ static bool TPT_CallNativeTeleport(id blockhead, uint64_t packedPosition) {
     SEL sel = sel_registerName("teleportToPos:");
     Method method = class_getInstanceMethod(object_getClass(blockhead), sel);
     if (!method) {
-        fprintf(stderr, "[TPReconnectTest] Blockhead.teleportToPos: method not found on %s.\\n",
+        fprintf(stderr, "[TPReconnectTest] Blockhead.teleportToPos: method not found on %s.\n",
                 class_getName(object_getClass(blockhead)));
         return false;
     }
@@ -314,13 +314,13 @@ static bool TPT_CallNativeTeleport(id blockhead, uint64_t packedPosition) {
 
     const char *encoding = method_getTypeEncoding(method);
     fprintf(stderr,
-            "[TPReconnectTest] Calling teleportToPos: (%d, %d), encoding=%s.\\n",
+            "[TPReconnectTest] Calling teleportToPos: (%d, %d), encoding=%s.\n",
             destination.x, destination.y, encoding ? encoding : "unknown");
 
     unsigned char success = ((TPT_TeleportIMP)imp)(blockhead, sel, destination);
     if (!success) {
         fprintf(stderr,
-                "[TPReconnectTest] Native teleport rejected destination (%d, %d).\\n",
+                "[TPReconnectTest] Native teleport rejected destination (%d, %d).\n",
                 destination.x, destination.y);
         return false;
     }
@@ -328,17 +328,17 @@ static bool TPT_CallNativeTeleport(id blockhead, uint64_t packedPosition) {
     TPT_IntPair actual = {0, 0};
     if (!TPT_GetBlockheadPosition(blockhead, &actual)) {
         fprintf(stderr,
-                "[TPReconnectTest] Native method returned success but Blockhead.pos could not be read.\\n");
+                "[TPReconnectTest] Native method returned success but Blockhead.pos could not be read.\n");
         return false;
     }
 
     fprintf(stderr,
-            "[TPReconnectTest] Native method returned success; Blockhead.pos is (%d, %d).\\n",
+            "[TPReconnectTest] Native method returned success; Blockhead.pos is (%d, %d).\n",
             actual.x, actual.y);
 
     if (actual.x != destination.x || actual.y != destination.y) {
         fprintf(stderr,
-                "[TPReconnectTest] Position verification failed: expected (%d, %d), found (%d, %d).\\n",
+                "[TPReconnectTest] Position verification failed: expected (%d, %d), found (%d, %d).\n",
                 destination.x, destination.y, actual.x, actual.y);
         return false;
     }
@@ -533,7 +533,7 @@ static void TPT_HandleCommand(id self, SEL command, id commandString, id clientI
      */
     TPT_SaveBlockheads(world);
     fprintf(stderr,
-            "[TPReconnectTest] Verified destination (%d, %d); scheduling disconnect.\\n",
+            "[TPReconnectTest] Verified destination (%d, %d); scheduling disconnect.\n",
             (int32_t)(uint32_t)(spawnPosition & UINT64_C(0xffffffff)),
             (int32_t)(uint32_t)(spawnPosition >> 32));
     if (!TPT_QueueReconnect(self, clientID, playerName)) {
