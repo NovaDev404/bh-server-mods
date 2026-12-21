@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
+#include "command_hook_lock.h"
 
 // --- CONFIGURATION ---
 #define CLASS_SERVER        "BHServer"
@@ -219,12 +220,21 @@ static void* BH_LoaderThread(void* arg) {
     Class clsDynWorld = objc_getClass(CLASS_DYNWORLD);
 
     if (clsServer) {
-        // Hook Command Handler
-        SEL sCmd = sel_registerName("handleCommand:issueClient:");
-        Method mCmd = class_getInstanceMethod(clsServer, sCmd);
-        if (mCmd) {
-            Real_HandleCommand = (IMP_Cmd)method_getImplementation(mCmd);
-            method_setImplementation(mCmd, (IMP)Hook_HandleCommand);
+        // Hook Command Handler (serialized with every other command mod)
+        int hook_lock_fd = BH_CommandHookLock();
+        if (hook_lock_fd >= 0) {
+            SEL sCmd = sel_registerName("handleCommand:issueClient:");
+            Method mCmd = class_getInstanceMethod(clsServer, sCmd);
+            if (mCmd) {
+                Real_HandleCommand = (IMP_Cmd)method_getImplementation(mCmd);
+                method_setImplementation(mCmd, (IMP)Hook_HandleCommand);
+                printf("[BanDrops] Command hook installed.\\n");
+            } else {
+                printf("[BanDrops] Command method not found.\\n");
+            }
+            BH_CommandHookUnlock(hook_lock_fd);
+        } else {
+            printf("[BanDrops] Could not lock command hook installation.\\n");
         }
 
         // Cache Send Message IMP
