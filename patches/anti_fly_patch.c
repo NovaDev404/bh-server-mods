@@ -38,7 +38,7 @@ typedef bool (*ZAF_IMP_IsAdmin)(id, SEL, id);
 typedef void (*ZAF_IMP_Chat)(id, SEL, id, bool, id);
 typedef int (*ZAF_IMP_Int)(id, SEL);
 typedef const char* (*ZAF_IMP_UTF8)(id, SEL);
-typedef id (*ZAF_IMP_Cmd)(id, SEL, id, id);
+typedef void (*ZAF_IMP_Cmd)(id, SEL, id, id);
 
 // --- RUNTIME POINTERS ---
 static Class (*ZAF_objc_getClass)(const char *name);
@@ -143,7 +143,7 @@ static void ZAF_SendSystemMsg(const char* msg) {
 // =============================================================
 
 // HOOK COMMANDS: Intercepts /antifly on BHServer
-static id ZAF_Hook_Srv_HandleCmd(id self, SEL _cmd, id command, id issueClient) {
+static void ZAF_Hook_Srv_HandleCmd(id self, SEL _cmd, id command, id issueClient) {
     const char* cmdStr = ZAF_ObjC_To_C(command);
     
     if (cmdStr && strncasecmp(cmdStr, "/antifly", 8) == 0) {
@@ -163,11 +163,10 @@ static id ZAF_Hook_Srv_HandleCmd(id self, SEL _cmd, id command, id issueClient) 
             else ZAF_SendSystemMsg("[Anti-Fly] Status: INACTIVE");
         }
         
-        return NULL; // Prevent "Unknown Command"
+        return; // Prevent "Unknown Command"
     }
 
-    if (ZAF_orig_Srv_HandleCmd) return ((ZAF_IMP_Cmd)ZAF_orig_Srv_HandleCmd)(self, _cmd, command, issueClient);
-    return NULL;
+    if (ZAF_orig_Srv_HandleCmd) ((ZAF_IMP_Cmd)ZAF_orig_Srv_HandleCmd)(self, _cmd, command, issueClient);
 }
 
 // HOOK UPDATE GLOBAL: Manages player tracking & cleanup
