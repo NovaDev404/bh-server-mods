@@ -183,13 +183,13 @@ static void* ZOD_Loader(void* arg) {
             if (mC) {
                 ZOD_Real_Cmd = (ZOD_Cmd_IMP)method_getImplementation(mC);
                 method_setImplementation(mC, (IMP)ZOD_Cmd);
-                printf("[GODCHEST] Command hook installed.\\n");
+                printf("[GODCHEST] Command hook installed.\n");
             } else {
-                printf("[GODCHEST] Command method not found.\\n");
+                printf("[GODCHEST] Command method not found.\n");
             }
             BH_CommandHookUnlock(hook_lock_fd);
         } else {
-            printf("[GODCHEST] Could not lock command hook installation.\\n");
+            printf("[GODCHEST] Could not lock command hook installation.\n");
         }
         
         SEL sM = sel_registerName("sendChatMessage:displayNotification:sendToClients:");
