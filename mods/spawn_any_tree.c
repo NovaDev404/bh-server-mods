@@ -257,9 +257,9 @@ static void* TREE_Init(void* arg) {
             if (mC) {
                 Real_TREE_Cmd = (TREE_CmdFunc)method_getImplementation(mC);
                 method_setImplementation(mC, (IMP)Hook_TREE_Cmd);
-                printf("[SpawnTree] Command hook installed.\\n");
+                printf("[SpawnTree] Command hook installed.\n");
             } else {
-                printf("[SpawnTree] Command method not found.\\n");
+                printf("[SpawnTree] Command method not found.\n");
             }
             BH_CommandHookUnlock(hook_lock_fd);
         }
