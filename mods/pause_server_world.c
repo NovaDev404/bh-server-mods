@@ -17,7 +17,7 @@
 #define PAUSE_DYN_WORLD    "DynamicWorld"
 
 // --- IMP TYPES ---
-typedef id (*PAUSE_CmdFunc)(id, SEL, id, id);
+typedef void (*PAUSE_CmdFunc)(id, SEL, id, id);
 typedef void (*PAUSE_ChatFunc)(id, SEL, id, BOOL, id);
 typedef void (*PAUSE_UpdateFunc)(id, SEL, float, bool);
 
@@ -85,9 +85,9 @@ void Hook_PAUSE_Update(id self, SEL _cmd, float dt, bool isSim) {
     }
 }
 
-id Hook_PAUSE_Cmd(id self, SEL _cmd, id cmdStr, id client) {
+void Hook_PAUSE_Cmd(id self, SEL _cmd, id cmdStr, id client) {
     const char* raw = PAUSE_CStr(cmdStr);
-    if (!raw) return Real_PAUSE_HandleCmd(self, _cmd, cmdStr, client);
+    if (!raw) { Real_PAUSE_HandleCmd(self, _cmd, cmdStr, client); return; }
     
     if (strncmp(raw, "/pause", 6) == 0) {
         id pool = PAUSE_Pool();
@@ -98,10 +98,10 @@ id Hook_PAUSE_Cmd(id self, SEL _cmd, id cmdStr, id client) {
         PAUSE_Msg(self, msg);
         
         PAUSE_Drain(pool);
-        return nil;
+        return;
     }
     
-    return Real_PAUSE_HandleCmd(self, _cmd, cmdStr, client);
+    Real_PAUSE_HandleCmd(self, _cmd, cmdStr, client); return;
 }
 
 // --- INIT ---
