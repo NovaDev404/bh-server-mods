@@ -457,20 +457,35 @@ static bool TPT_QueueReconnect(id server, id clientID,
 
     SEL performSel = sel_registerName("performSelector:withObject:afterDelay:");
     Method performMethod = class_getInstanceMethod(serverClass, performSel);
-    if (!callbackMethod || !performMethod ||
-        method_getNumberOfArguments(performMethod) != 5) {
+    if (!callbackMethod || !performMethod) {
         fprintf(stderr,
                 "[TPReconnectTest] NSObject delayed-selector API is unavailable.\n");
         return false;
     }
 
     const char *performEncoding = method_getTypeEncoding(performMethod);
-    if (!performEncoding || performEncoding[0] != 'v') {
-        fprintf(stderr,
-                "[TPReconnectTest] Unexpected delayed-selector encoding: %s.\n",
-                performEncoding ? performEncoding : "unknown");
-        return false;
-    }
+    char *returnType = method_copyReturnType(performMethod);
+    char *selectorType = method_copyArgumentType(performMethod, 2);
+    char *objectType = method_copyArgumentType(performMethod, 3);
+    char *delayType = method_copyArgumentType(performMethod, 4);
+    bool validSignature =
+        method_getNumberOfArguments(performMethod) == 5 &&
+        returnType && returnType[0] == 'v' &&
+        selectorType && selectorType[0] == ':' &&
+        objectType && objectType[0] == '@' &&
+        delayType && delayType[0] == 'd';
+
+    fprintf(stderr,
+            "[TPReconnectTest] Delayed-selector encoding=%s valid=%d.\n",
+            performEncoding ? performEncoding : "unknown",
+            validSignature ? 1 : 0);
+
+    free(returnType);
+    free(selectorType);
+    free(objectType);
+    free(delayType);
+
+    if (!validSignature) return false;
 
     char message[220];
     snprintf(message, sizeof(message),
