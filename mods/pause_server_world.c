@@ -116,9 +116,9 @@ static void* PAUSE_Init(void* arg) {
             if (mC) {
                 Real_PAUSE_HandleCmd = (PAUSE_CmdFunc)method_getImplementation(mC);
                 method_setImplementation(mC, (IMP)Hook_PAUSE_Cmd);
-                printf("[PauseWorld] Command hook installed.\\n");
+                printf("[PauseWorld] Command hook installed.\n");
             } else {
-                printf("[PauseWorld] Command method not found.\\n");
+                printf("[PauseWorld] Command method not found.\n");
             }
             BH_CommandHookUnlock(hook_lock_fd);
         }
