@@ -97,7 +97,7 @@ Patches are native C-based runtime modules stored in `patches/` and loaded as `.
 ### Critical patches (always enabled)
 
 - **`name_exploit`:** Blocks invalid or empty player names and known exploit strings.
-- **Chat Command Bridge:** Forwards in-game slash commands to the server's existing command-hook chain, preserving the connected player's ID.
+- **Chat Command Bridge:** Dispatches in-game slash commands to the server's existing command-hook chain exactly once, preserving the connected player's ID and preventing the original chat path from executing the same command again.
 
 - **`compact_logging`:** Shortens GNUstep `NSLog` prefixes to `HH:MM:SS.mmm [PID] message`, removes redundant process labels, and retains distinct thread IDs. Set `BH_LOG_FULL_DATE=1` to keep the date.
 
