@@ -577,7 +577,8 @@ static void STP_HandleTestCommand(id server, id clientID) {
         STP_UTF8(STP_ObjectIvar(blockhead, "clientName"))
             ? STP_UTF8(STP_ObjectIvar(blockhead, "clientName")) : "player",
         current.x, current.y, destination.x, destination.y,
-        sent ? "requested" : "left to normal sync");
+        sendResult > 0 ? "sent reliably" :
+            (sendResult == 0 ? "queued for normal send" : "failed"));
     STP_DrainPool(pool);
 }
 
