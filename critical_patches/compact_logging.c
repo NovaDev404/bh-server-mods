@@ -1,5 +1,5 @@
 /*
- * CompactLogging - trims redundant GNUstep NSLog prefixes.
+ * CompactLogging - compacts GNUstep prefixes and normalises server events.
  *
  * GNUstep builds a timestamp/process/PID[/TID] prefix before forwarding an
  * NSLog message through _NSLog_printf_handler. This patch replaces that
@@ -8,6 +8,8 @@
  *
  * The original GNUstep handler is still used for the final write, preserving
  * its configured descriptor, syslog behaviour, and output routing.
+ * Known Blockheads events are rewritten to consistent INFO/WARN/ERROR lines;
+ * unknown NSLog messages are preserved with heuristic severity classification.
  *
  * Set BH_LOG_FULL_DATE=1 to retain YYYY-MM-DD in compact output.
  * Lines that do not match the expected GNUstep prefix are passed through
@@ -18,6 +20,8 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +44,253 @@ typedef id (*Compact_StringWithUTF8IMP)(id, SEL, const char *);
 static Compact_NSLogHandler *Compact_HandlerSlot = NULL;
 static Compact_NSLogHandler Compact_OriginalHandler = NULL;
 static bool Compact_KeepDate = false;
+
+
+static bool Compact_ContainsCaseInsensitive(const char *text,
+                                             const char *needle) {
+    if (!text || !needle || !*needle) return false;
+    size_t needleLength = strlen(needle);
+
+    for (const char *p = text; *p; ++p) {
+        size_t i = 0;
+        while (i < needleLength && p[i]) {
+            unsigned char a = (unsigned char)p[i];
+            unsigned char b = (unsigned char)needle[i];
+            if (tolower(a) != tolower(b)) break;
+            ++i;
+        }
+        if (i == needleLength) return true;
+    }
+    return false;
+}
+
+static void Compact_TrimSpan(const char **start, size_t *length) {
+    while (*length && (**start == ' ' || **start == '\t')) {
+        ++(*start);
+        --(*length);
+    }
+    while (*length &&
+           ((*start)[*length - 1] == ' ' ||
+            (*start)[*length - 1] == '\t' ||
+            (*start)[*length - 1] == '\r' ||
+            (*start)[*length - 1] == '\n')) {
+        --(*length);
+    }
+}
+
+static char *Compact_CopyFormatted(const char *format,
+                                   const char *a, size_t aLength,
+                                   unsigned long number,
+                                   const char *b, size_t bLength,
+                                   const char *c, size_t cLength) {
+    size_t capacity = aLength + bLength + cLength + 256U;
+    char *result = malloc(capacity);
+    if (!result) return NULL;
+
+    if (strcmp(format, "world") == 0) {
+        snprintf(result, capacity,
+                 "World loading: \"%.*s\" (port=%lu, id=%.*s)",
+                 (int)aLength, a, number, (int)bLength, b);
+    } else if (strcmp(format, "settings") == 0) {
+        snprintf(result, capacity,
+                 "World configuration: size=%.*s expert_mode=%.*s",
+                 (int)aLength, a, (int)bLength, b);
+    } else if (strcmp(format, "seed") == 0) {
+        snprintf(result, capacity, "World seed: %.*s",
+                 (int)aLength, a);
+    } else if (strcmp(format, "save") == 0) {
+        snprintf(result, capacity, "Save interval: %.*ss",
+                 (int)aLength, a);
+    } else if (strcmp(format, "player") == 0) {
+        snprintf(result, capacity,
+                 "Player connected: %.*s (ip=%.*s, id=%.*s)",
+                 (int)aLength, a, (int)bLength, b,
+                 (int)cLength, c);
+    } else {
+        free(result);
+        return NULL;
+    }
+
+    return result;
+}
+
+/*
+ * NSLog has no severity argument. Severity is inferred conservatively from
+ * recognisable message words; otherwise the message is treated as INFO.
+ * Known server startup/connection messages are also rewritten into a stable,
+ * key=value style without throwing away their original identifiers.
+ */
+static bool Compact_NormaliseMessage(const char *input,
+                                     char **output,
+                                     const char **level) {
+    if (!input || !output || !level) return false;
+    *output = NULL;
+    *level = "INFO";
+
+    size_t length = strnlen(input, COMPACT_LOG_MAX_BYTES);
+    if (length >= COMPACT_LOG_MAX_BYTES) return false;
+
+    /* Avoid adding a second severity prefix if the caller already supplied one. */
+    if (strncmp(input, "INFO ", 5U) == 0) {
+        input += 5U;
+        length -= 5U;
+        *level = "INFO";
+    } else if (strncmp(input, "WARN ", 5U) == 0) {
+        input += 5U;
+        length -= 5U;
+        *level = "WARN";
+    } else if (strncmp(input, "ERROR ", 6U) == 0) {
+        input += 6U;
+        length -= 6U;
+        *level = "ERROR";
+    } else if (strncmp(input, "DEBUG ", 6U) == 0) {
+        input += 6U;
+        length -= 6U;
+        *level = "DEBUG";
+    }
+
+    /* Specific error indicators take precedence over warning indicators. */
+    if (Compact_ContainsCaseInsensitive(input, "fatal") ||
+        Compact_ContainsCaseInsensitive(input, "exception") ||
+        Compact_ContainsCaseInsensitive(input, "crash") ||
+        Compact_ContainsCaseInsensitive(input, "failed") ||
+        Compact_ContainsCaseInsensitive(input, "error")) {
+        *level = "ERROR";
+    } else if (Compact_ContainsCaseInsensitive(input, "warning") ||
+               Compact_ContainsCaseInsensitive(input, "rejected") ||
+               Compact_ContainsCaseInsensitive(input, "invalid") ||
+               Compact_ContainsCaseInsensitive(input, "unavailable") ||
+               Compact_ContainsCaseInsensitive(input, "refused")) {
+        *level = "WARN";
+    }
+
+    const char *worldPrefix = "Loading world named \"";
+    size_t worldPrefixLength = strlen(worldPrefix);
+    if (strncmp(input, worldPrefix, worldPrefixLength) == 0) {
+        const char *worldStart = input + worldPrefixLength;
+        const char *worldEnd = strchr(worldStart, '"');
+        if (worldEnd) {
+            const char *portMarker = strstr(worldEnd + 1, "on port ");
+            if (portMarker) {
+                const char *portStart = portMarker + 8;
+                char *portEnd = NULL;
+                unsigned long port = strtoul(portStart, &portEnd, 10);
+                if (portEnd != portStart && port <= 65535UL) {
+                    while (*portEnd == ' ') ++portEnd;
+                    const char *idMarker = "with id:";
+                    size_t idMarkerLength = strlen(idMarker);
+                    if (strncmp(portEnd, idMarker, idMarkerLength) == 0) {
+                        const char *idStart = portEnd + idMarkerLength;
+                        size_t idLength = strlen(idStart);
+                        Compact_TrimSpan(&idStart, &idLength);
+                        size_t worldLength = (size_t)(worldEnd - worldStart);
+                        char *rewritten = Compact_CopyFormatted(
+                            "world", worldStart, worldLength, port,
+                            idStart, idLength, NULL, 0);
+                        if (rewritten) {
+                            *output = rewritten;
+                            *level = "INFO";
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const char *settingsPrefix = "loading world with size:";
+    size_t settingsPrefixLength = strlen(settingsPrefix);
+    if (strncmp(input, settingsPrefix, settingsPrefixLength) == 0) {
+        const char *sizeStart = input + settingsPrefixLength;
+        const char *space = strchr(sizeStart, ' ');
+        if (space && strncmp(space, " expertMode:", 12U) == 0) {
+            const char *modeStart = space + 12U;
+            size_t sizeLength = (size_t)(space - sizeStart);
+            size_t modeLength = strcspn(modeStart, " \t\r\n");
+            if (sizeLength && modeLength) {
+                char *rewritten = Compact_CopyFormatted(
+                    "settings", sizeStart, sizeLength, 0,
+                    modeStart, modeLength, NULL, 0);
+                if (rewritten) {
+                    *output = rewritten;
+                    *level = "INFO";
+                    return true;
+                }
+            }
+        }
+    }
+
+    const char *seedPrefix = "using seed:";
+    size_t seedPrefixLength = strlen(seedPrefix);
+    if (strncmp(input, seedPrefix, seedPrefixLength) == 0) {
+        const char *seed = input + seedPrefixLength;
+        size_t seedLength = strlen(seed);
+        Compact_TrimSpan(&seed, &seedLength);
+        char *rewritten = Compact_CopyFormatted(
+            "seed", seed, seedLength, 0, NULL, 0, NULL, 0);
+        if (rewritten) {
+            *output = rewritten;
+            *level = "INFO";
+            return true;
+        }
+    }
+
+    const char *savePrefix = "save delay:";
+    size_t savePrefixLength = strlen(savePrefix);
+    if (strncmp(input, savePrefix, savePrefixLength) == 0) {
+        const char *delay = input + savePrefixLength;
+        size_t delayLength = strlen(delay);
+        Compact_TrimSpan(&delay, &delayLength);
+        char *rewritten = Compact_CopyFormatted(
+            "save", delay, delayLength, 0, NULL, 0, NULL, 0);
+        if (rewritten) {
+            *output = rewritten;
+            *level = "INFO";
+            return true;
+        }
+    }
+
+    if (strcmp(input, "World load complete.") == 0) {
+        *output = strdup("World loaded.");
+        *level = "INFO";
+        return *output != NULL;
+    }
+
+    const char *playerMarker = " - Player Connected ";
+    const char *playerStart = strstr(input, playerMarker);
+    if (playerStart) {
+        playerStart += strlen(playerMarker);
+        const char *firstPipe = strchr(playerStart, '|');
+        const char *secondPipe = firstPipe ? strchr(firstPipe + 1, '|') : NULL;
+        if (firstPipe && secondPipe) {
+            const char *name = playerStart;
+            size_t nameLength = (size_t)(firstPipe - name);
+            const char *ip = firstPipe + 1;
+            size_t ipLength = (size_t)(secondPipe - ip);
+            const char *playerID = secondPipe + 1;
+            size_t playerIDLength = strlen(playerID);
+            Compact_TrimSpan(&name, &nameLength);
+            Compact_TrimSpan(&ip, &ipLength);
+            Compact_TrimSpan(&playerID, &playerIDLength);
+            char *rewritten = Compact_CopyFormatted(
+                "player", name, nameLength, 0,
+                ip, ipLength, playerID, playerIDLength);
+            if (rewritten) {
+                *output = rewritten;
+                *level = "INFO";
+                return true;
+            }
+        }
+    }
+
+    /* Unrecognised messages remain intact, with an inferred severity label. */
+    *output = malloc(length + 1U);
+    if (!*output) return false;
+    memcpy(*output, input, length);
+    (*output)[length] = '\0';
+    return true;
+}
+
 
 static bool Compact_IsDigits(const char *text, size_t length) {
     if (!text || length == 0) return false;
@@ -128,20 +379,33 @@ static bool Compact_FormatLine(const char *input, char **output) {
         ++messageStart;
     }
 
+    char *normalisedMessage = NULL;
+    const char *severity = "INFO";
+    if (!Compact_NormaliseMessage(messageStart, &normalisedMessage, &severity) ||
+        !normalisedMessage) {
+        return false;
+    }
+
     const char *prefixStart = Compact_KeepDate ? input : timestampStart;
     size_t timestampLength = (size_t)(timestampEnd - prefixStart);
     size_t identifierOutLength = (size_t)(identifierEnd - identifierStart);
-    size_t messageLength = (size_t)((input + inputLength) - messageStart);
+    size_t messageLength = strlen(normalisedMessage);
+    size_t severityLength = strlen(severity);
+    const size_t fixedLength = 10U; /* " [" + "] " + five-char level + space */
 
-    /* Enough space for " [" + identifier + "] " + the original message. */
-    if (timestampLength > SIZE_MAX - identifierOutLength - messageLength - 5U) {
+    if (timestampLength > SIZE_MAX - identifierOutLength - messageLength -
+                          fixedLength - 1U) {
+        free(normalisedMessage);
         return false;
     }
 
     size_t outputLength = timestampLength + identifierOutLength +
-                          messageLength + 4U;
+                          messageLength + fixedLength;
     char *formatted = malloc(outputLength + 1U);
-    if (!formatted) return false;
+    if (!formatted) {
+        free(normalisedMessage);
+        return false;
+    }
 
     char *cursor = formatted;
     memcpy(cursor, prefixStart, timestampLength);
@@ -152,10 +416,17 @@ static bool Compact_FormatLine(const char *input, char **output) {
     cursor += identifierOutLength;
     memcpy(cursor, "] ", 2U);
     cursor += 2U;
-    memcpy(cursor, messageStart, messageLength);
+
+    memcpy(cursor, severity, severityLength);
+    cursor += severityLength;
+    while (severityLength++ < 5U) *cursor++ = ' ';
+    *cursor++ = ' ';
+
+    memcpy(cursor, normalisedMessage, messageLength);
     cursor += messageLength;
     *cursor = '\0';
 
+    free(normalisedMessage);
     *output = formatted;
     return true;
 }
