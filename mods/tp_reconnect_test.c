@@ -407,12 +407,42 @@ static bool TPT_SendNetUpdate(id dynamicWorld, id blockhead) {
     fprintf(stderr,
             "[TPReconnectTest] Requested normal network update for Blockhead %p.\n",
             blockhead);
+
+    SEL clientUpdateSel = sel_registerName("updateNetDataForClient:");
+    Method clientUpdateMethod = class_getInstanceMethod(
+        object_getClass(blockhead), clientUpdateSel
+    );
+    const char *clientUpdateEncoding = clientUpdateMethod
+        ? method_getTypeEncoding(clientUpdateMethod) : NULL;
+    fprintf(stderr,
+            "[TPReconnectTest] Blockhead.updateNetDataForClient: candidate encoding=%s.\n",
+            clientUpdateEncoding ? clientUpdateEncoding : "unavailable");
     return true;
 }
 
 static bool TPT_ScheduleSelector(id server, const char *selectorName,
                                  IMP callback, id object, double delay);
 static bool TPT_DisconnectForReconnect(id server, id clientID);
+
+static bool TPT_GetServerControlState(id blockhead, bool *enabled) {
+    if (!blockhead || !enabled) return false;
+
+    SEL sel = sel_registerName("isClientBlockheadBeingControlledByServer");
+    Method method = class_getInstanceMethod(object_getClass(blockhead), sel);
+    if (!method || method_getNumberOfArguments(method) != 2) return false;
+
+    char *returnType = method_copyReturnType(method);
+    bool valid = returnType &&
+                 (returnType[0] == 'C' || returnType[0] == 'c' ||
+                  returnType[0] == 'B');
+    free(returnType);
+    if (!valid) return false;
+
+    *enabled = ((TPT_BoolGetterIMP)method_getImplementation(method))(
+        blockhead, sel
+    ) != 0;
+    return true;
+}
 
 static bool TPT_SetServerControlled(id blockhead, bool enabled) {
     if (!blockhead) return false;
@@ -444,12 +474,34 @@ static bool TPT_SetServerControlled(id blockhead, bool enabled) {
     ((TPT_BoolSetterIMP)method_getImplementation(method))(
         blockhead, sel, enabled ? 1 : 0
     );
+
+    bool actual = false;
+    if (TPT_GetServerControlState(blockhead, &actual)) {
+        fprintf(stderr,
+                "[TPReconnectTest] Server-control readback=%d expected=%d.\n",
+                actual ? 1 : 0, enabled ? 1 : 0);
+    } else {
+        fprintf(stderr,
+                "[TPReconnectTest] Server-control getter unavailable for readback.\n");
+    }
     return true;
 }
 
 static void TPT_RestoreControlAfterDelay(id server, SEL selector, id blockhead) {
     (void)server;
     (void)selector;
+
+    TPT_IntPair position = {0, 0};
+    bool hasPosition = TPT_GetBlockheadPosition(blockhead, &position);
+    bool serverControlled = false;
+    bool hasControlState = TPT_GetServerControlState(blockhead, &serverControlled);
+    fprintf(stderr,
+            "[TPReconnectTest] Two-second check before restoring control: pos=%s(%d,%d) server-controlled=%s%d.\n",
+            hasPosition ? "" : "unavailable ",
+            position.x, position.y,
+            hasControlState ? "" : "unavailable ",
+            hasControlState ? (serverControlled ? 1 : 0) : -1);
+
     if (TPT_SetServerControlled(blockhead, false)) {
         fprintf(stderr,
                 "[TPReconnectTest] Restored client control after temporary server authority.\n");
@@ -760,6 +812,25 @@ static void TPT_HandleCommand(id self, SEL command, id commandString, id clientI
     id world = TPT_GetWorld(self);
     id dynamicWorld = TPT_GetDynamicWorld(world);
     id aliasObject = TPT_PlayerNameForID(self, clientID);
+    const char *playerName = TPT_UTF8(aliasObject);
+
+    /*
+     * Reconnect deliberately does not require an active Blockhead here.
+     * The disconnect callback searches disconnected-player collections
+     * after the server has completed its cleanup.
+     */
+    if (reconnect) {
+        fprintf(stderr,
+                "[TPReconnectTest] Queueing reconnect test without active-Blockhead prelookup for %s.\n",
+                playerName && *playerName ? playerName : "unknown player");
+        if (!TPT_QueueReconnect(self, clientID, playerName)) {
+            TPT_SendMessage(self,
+                "[TP Test] Could not schedule the disconnect-first test.");
+        }
+        TPT_DrainPool(pool);
+        return;
+    }
+
     id blockhead = TPT_FindActiveBlockhead(dynamicWorld, clientID);
 
     /*
@@ -792,7 +863,6 @@ static void TPT_HandleCommand(id self, SEL command, id commandString, id clientI
         return;
     }
 
-    const char *playerName = TPT_UTF8(aliasObject);
     if (!playerName || !*playerName) {
         playerName = TPT_UTF8(TPT_ObjectIvar(blockhead, "clientName"));
     }
@@ -830,20 +900,6 @@ static void TPT_HandleCommand(id self, SEL command, id commandString, id clientI
         }
         TPT_DrainPool(pool);
         return;
-    }
-
-    fprintf(stderr,
-            "[TPReconnectTest] Running disconnect-first reconnect test for %s.\n",
-            playerName && *playerName ? playerName : "unknown player");
-
-    /*
-     * The active client can overwrite server-side coordinates with its next
-     * movement update. Disconnect first, then teleport the persisted
-     * disconnected Blockhead after the server's disconnect cleanup completes.
-     */
-    if (!TPT_QueueReconnect(self, clientID, playerName)) {
-        TPT_SendMessage(self,
-            "[TP Test] Could not schedule the disconnect-first test.");
     }
 
     TPT_DrainPool(pool);
