@@ -35,9 +35,7 @@ typedef void (*Compact_NSLogHandler)(id);
 typedef id (*Compact_GSLogLockFn)(void);
 typedef void (*Compact_LockIMP)(id, SEL);
 typedef const char *(*Compact_UTF8IMP)(id, SEL);
-typedef id (*Compact_AllocIMP)(id, SEL);
-typedef id (*Compact_InitUTF8IMP)(id, SEL, const char *);
-typedef void (*Compact_ReleaseIMP)(id, SEL);
+typedef id (*Compact_StringWithUTF8IMP)(id, SEL, const char *);
 
 static Compact_NSLogHandler *Compact_HandlerSlot = NULL;
 static Compact_NSLogHandler Compact_OriginalHandler = NULL;
@@ -190,23 +188,21 @@ static void Compact_LoggingHandler(id message) {
         return;
     }
 
-    SEL allocSelector = sel_registerName("alloc");
-    SEL initSelector = sel_registerName("initWithUTF8String:");
-    SEL releaseSelector = sel_registerName("release");
-
-    IMP allocLookup = objc_msg_lookup((id)stringClass, allocSelector);
-    IMP initLookup = objc_msg_lookup((id)stringClass, initSelector);
-    if (!allocLookup || !initLookup) {
+    /*
+     * NSString is a class cluster. On GNUstep, +alloc returns a
+     * GSPlaceholderString, which does not implement -initWithUTF8String:.
+     * Use the class factory so GNUstep can return its concrete string type.
+     */
+    SEL stringSelector = sel_registerName("stringWithUTF8String:");
+    IMP stringLookup = objc_msg_lookup((id)stringClass, stringSelector);
+    if (!stringLookup) {
         free(formatted);
         Compact_OriginalHandler(message);
         return;
     }
 
-    id allocated = ((Compact_AllocIMP)allocLookup)((id)stringClass,
-                                                   allocSelector);
-    id rewritten = allocated
-        ? ((Compact_InitUTF8IMP)initLookup)(allocated, initSelector, formatted)
-        : (id)0;
+    id rewritten = ((Compact_StringWithUTF8IMP)stringLookup)(
+        (id)stringClass, stringSelector, formatted);
     free(formatted);
 
     if (!rewritten) {
@@ -214,12 +210,9 @@ static void Compact_LoggingHandler(id message) {
         return;
     }
 
+    /* The class factory returns an autoreleased NSString; the original
+       handler consumes it synchronously, within the caller's log context. */
     Compact_OriginalHandler(rewritten);
-
-    IMP releaseLookup = objc_msg_lookup(rewritten, releaseSelector);
-    if (releaseLookup) {
-        ((Compact_ReleaseIMP)releaseLookup)(rewritten, releaseSelector);
-    }
 }
 
 static bool Compact_InstallLoggingHandler(void) {
