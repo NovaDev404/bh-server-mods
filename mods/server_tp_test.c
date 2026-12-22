@@ -55,6 +55,199 @@ typedef void (*STP_PerformAfterDelayIMP)(id, SEL, SEL, id, double);
 static STP_CommandIMP STP_RealCommand = NULL;
 static STP_ChatIMP STP_RealChat = NULL;
 
+/* Diagnostic wrappers: record the real replication path, not just our calls. */
+typedef void (*STP_NetworkSendIMP)(id, SEL, id, id, unsigned char);
+typedef void (*STP_AddUpdateIMP)(id, SEL, id, unsigned char, unsigned char);
+typedef void (*STP_SendAllIMP)(id, SEL);
+typedef void (*STP_RemoteObjectIMP)(id, SEL, id);
+typedef void (*STP_WorldRemoteIMP)(id, SEL, id, int, id);
+typedef id (*STP_DescriptionIMP)(id, SEL);
+
+static STP_NetworkSendIMP STP_RealNetworkSend = NULL;
+static STP_AddUpdateIMP STP_RealAddUpdate = NULL;
+static STP_SendAllIMP STP_RealSendAll = NULL;
+static STP_RemoteObjectIMP STP_RealBlockheadRemoteUpdate = NULL;
+static STP_WorldRemoteIMP STP_RealWorldRemoteUpdate = NULL;
+static STP_WorldRemoteIMP STP_RealDynamicWorldRemoteUpdate = NULL;
+static Method STP_HookedMethods[16];
+static unsigned int STP_HookedMethodCount = 0;
+
+static void STP_LogObject(const char *label, id object) {
+    if (!object) {
+        fprintf(stderr, "[ServerTPTest][NET] %s: nil\n", label);
+        return;
+    }
+
+    const char *className = class_getName(object_getClass(object));
+    SEL descriptionSel = sel_registerName("description");
+    IMP descriptionImp = objc_msg_lookup(object, descriptionSel);
+    id description = descriptionImp
+        ? ((STP_DescriptionIMP)descriptionImp)(object, descriptionSel)
+        : nil;
+    const char *utf8 = STP_UTF8(description);
+    fprintf(stderr,
+        "[ServerTPTest][NET] %s: ptr=%p class=%s description=%.*s\n",
+        label, object, className ? className : "(unknown)",
+        utf8 ? 700 : 0, utf8 ? utf8 : "");
+}
+
+static bool STP_MethodAlreadyHooked(Method method) {
+    if (!method) return true;
+    for (unsigned int i = 0; i < STP_HookedMethodCount; i++) {
+        if (STP_HookedMethods[i] == method) return true;
+    }
+    if (STP_HookedMethodCount < sizeof(STP_HookedMethods) / sizeof(STP_HookedMethods[0])) {
+        STP_HookedMethods[STP_HookedMethodCount++] = method;
+        return false;
+    }
+    return true;
+}
+
+static void STP_DiagnosticNetworkSend(id self, SEL selector,
+                                      id data, id peers,
+                                      unsigned char reliable) {
+    fprintf(stderr,
+        "[ServerTPTest][NET] BHServer.sendNetworkData:toPeers:reliable: ENTER reliable=%u\n",
+        reliable);
+    STP_LogObject("outgoing network data", data);
+    STP_LogObject("outgoing peers", peers);
+    if (STP_RealNetworkSend) {
+        STP_RealNetworkSend(self, selector, data, peers, reliable);
+        fprintf(stderr,
+            "[ServerTPTest][NET] BHServer.sendNetworkData:toPeers:reliable: RETURN\n");
+    } else {
+        fprintf(stderr,
+            "[ServerTPTest][NET] ERROR: original sendNetworkData IMP is NULL\n");
+    }
+}
+
+static void STP_DiagnosticAddUpdate(id self, SEL selector,
+                                    id data, unsigned char objectType,
+                                    unsigned char reliable) {
+    fprintf(stderr,
+        "[ServerTPTest][NET] ServerClient.addUpdateObjectDataToSend ENTER client=%p objectType=%u reliable=%u\n",
+        self, objectType, reliable);
+    STP_LogObject("queued object data", data);
+    if (STP_RealAddUpdate) {
+        STP_RealAddUpdate(self, selector, data, objectType, reliable);
+        fprintf(stderr,
+            "[ServerTPTest][NET] ServerClient.addUpdateObjectDataToSend RETURN\n");
+    } else {
+        fprintf(stderr,
+            "[ServerTPTest][NET] ERROR: original addUpdate IMP is NULL\n");
+    }
+}
+
+static void STP_DiagnosticSendAll(id self, SEL selector) {
+    fprintf(stderr,
+        "[ServerTPTest][NET] ServerClient.sendAllObjectData ENTER client=%p\n",
+        self);
+    if (STP_RealSendAll) {
+        STP_RealSendAll(self, selector);
+        fprintf(stderr,
+            "[ServerTPTest][NET] ServerClient.sendAllObjectData RETURN client=%p\n",
+            self);
+    } else {
+        fprintf(stderr,
+            "[ServerTPTest][NET] ERROR: original sendAllObjectData IMP is NULL\n");
+    }
+}
+
+static void STP_DiagnosticBlockheadRemoteUpdate(id self, SEL selector, id data) {
+    STP_IntPair before = {0, 0};
+    STP_GetPosition(self, &before);
+    fprintf(stderr,
+        "[ServerTPTest][NET] Blockhead.remoteUpdate ENTER blockhead=%p before=(%d,%d)\n",
+        self, before.x, before.y);
+    STP_LogObject("incoming Blockhead remoteUpdate data", data);
+    if (STP_RealBlockheadRemoteUpdate) {
+        STP_RealBlockheadRemoteUpdate(self, selector, data);
+    } else {
+        fprintf(stderr,
+            "[ServerTPTest][NET] ERROR: original Blockhead.remoteUpdate IMP is NULL\n");
+    }
+    STP_IntPair after = {0, 0};
+    STP_GetPosition(self, &after);
+    fprintf(stderr,
+        "[ServerTPTest][NET] Blockhead.remoteUpdate RETURN blockhead=%p after=(%d,%d)\n",
+        self, after.x, after.y);
+}
+
+static void STP_DiagnosticWorldRemoteUpdate(id self, SEL selector,
+                                            id data, int objectType,
+                                            id clientID) {
+    fprintf(stderr,
+        "[ServerTPTest][NET] World.remoteUpdate ENTER world=%p objectType=%d client=%s\n",
+        self, objectType,
+        STP_UTF8(clientID) ? STP_UTF8(clientID) : "(nil)");
+    STP_LogObject("World remoteUpdate payload", data);
+    if (STP_RealWorldRemoteUpdate) {
+        STP_RealWorldRemoteUpdate(self, selector, data, objectType, clientID);
+        fprintf(stderr, "[ServerTPTest][NET] World.remoteUpdate RETURN\n");
+    } else {
+        fprintf(stderr,
+            "[ServerTPTest][NET] ERROR: original World.remoteUpdate IMP is NULL\n");
+    }
+}
+
+static void STP_DiagnosticDynamicWorldRemoteUpdate(id self, SEL selector,
+                                                   id data, int objectType,
+                                                   id clientID) {
+    fprintf(stderr,
+        "[ServerTPTest][NET] DynamicWorld.remoteUpdate ENTER world=%p objectType=%d client=%s\n",
+        self, objectType,
+        STP_UTF8(clientID) ? STP_UTF8(clientID) : "(nil)");
+    STP_LogObject("DynamicWorld remoteUpdate payload", data);
+    if (STP_RealDynamicWorldRemoteUpdate) {
+        STP_RealDynamicWorldRemoteUpdate(self, selector, data, objectType, clientID);
+        fprintf(stderr, "[ServerTPTest][NET] DynamicWorld.remoteUpdate RETURN\n");
+    } else {
+        fprintf(stderr,
+            "[ServerTPTest][NET] ERROR: original DynamicWorld.remoteUpdate IMP is NULL\n");
+    }
+}
+
+static void STP_InstallDiagnosticHook(const char *className,
+                                      const char *selectorName,
+                                      IMP replacement,
+                                      IMP *original,
+                                      const char *label) {
+    Class cls = objc_getClass(className);
+    if (!cls) {
+        fprintf(stderr, "[ServerTPTest][DIAG] Class %s unavailable for %s\n",
+                className, label);
+        return;
+    }
+
+    SEL selector = sel_registerName(selectorName);
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method) {
+        fprintf(stderr, "[ServerTPTest][DIAG] %s.%s unavailable\n",
+                className, selectorName);
+        return;
+    }
+    if (STP_MethodAlreadyHooked(method)) {
+        fprintf(stderr,
+            "[ServerTPTest][DIAG] %s.%s shares an already-hooked Method; skipped\n",
+            className, selectorName);
+        return;
+    }
+
+    const char *encoding = method_getTypeEncoding(method);
+    IMP previous = method_getImplementation(method);
+    if (!previous || !encoding) {
+        fprintf(stderr, "[ServerTPTest][DIAG] %s.%s has no IMP/encoding\n",
+                className, selectorName);
+        return;
+    }
+
+    *original = previous;
+    method_setImplementation(method, replacement);
+    fprintf(stderr,
+        "[ServerTPTest][DIAG] Hooked %s.%s encoding=%s original=%p wrapper=%p\n",
+        className, selectorName, encoding, previous, replacement);
+}
+
 static id STP_CreatePool(void) {
     Class poolClass = objc_getClass("NSAutoreleasePool");
     if (!poolClass) return nil;
@@ -819,6 +1012,46 @@ static void *STP_Install(void *unused) {
     }
 
     method_setImplementation(commandMethod, (IMP)STP_HandleCommand);
+
+    /*
+     * Instrument both directions of the real replication path. These hooks
+     * let the next log prove whether data is queued, sent, and then received/
+     * applied, instead of treating sendAllObjectData returning as success.
+     */
+    STP_InstallDiagnosticHook(
+        "BHServer", "sendNetworkData:toPeers:reliable:",
+        (IMP)STP_DiagnosticNetworkSend, (IMP *)&STP_RealNetworkSend,
+        "network send"
+    );
+    STP_InstallDiagnosticHook(
+        "ServerClient", "addUpdateObjectDataToSend:ofType:reliable:",
+        (IMP)STP_DiagnosticAddUpdate, (IMP *)&STP_RealAddUpdate,
+        "object update queue"
+    );
+    STP_InstallDiagnosticHook(
+        "ServerClient", "sendAllObjectData",
+        (IMP)STP_DiagnosticSendAll, (IMP *)&STP_RealSendAll,
+        "object update flush"
+    );
+    STP_InstallDiagnosticHook(
+        "Blockhead", "remoteUpdate:",
+        (IMP)STP_DiagnosticBlockheadRemoteUpdate,
+        (IMP *)&STP_RealBlockheadRemoteUpdate,
+        "Blockhead receive"
+    );
+    STP_InstallDiagnosticHook(
+        "World", "remoteUpdate:forObjectsOfType:fromClient:",
+        (IMP)STP_DiagnosticWorldRemoteUpdate,
+        (IMP *)&STP_RealWorldRemoteUpdate,
+        "World receive"
+    );
+    STP_InstallDiagnosticHook(
+        "DynamicWorld", "remoteUpdate:forObjectsOfType:fromClient:",
+        (IMP)STP_DiagnosticDynamicWorldRemoteUpdate,
+        (IMP *)&STP_RealDynamicWorldRemoteUpdate,
+        "DynamicWorld receive"
+    );
+
     BH_CommandHookUnlock(lockFD);
 
     Method chatMethod = class_getInstanceMethod(
