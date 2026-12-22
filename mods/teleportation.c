@@ -326,25 +326,11 @@ typedef id (*TPR_ParsePropertyListIMP)(id, SEL, id, unsigned long,
                                        unsigned long *, id *);
 typedef id (*TPR_SerializePropertyListIMP)(id, SEL, id, unsigned long,
                                            unsigned long, id *);
-typedef int (*TPR_MDBEnvGetPathIMP)(void *, const char **);
-typedef int (*TPR_MDBTxnBeginIMP)(void *, void *, unsigned int, void **);
-typedef int (*TPR_MDBTxnCommitIMP)(void *);
-typedef void (*TPR_MDBTxnAbortIMP)(void *);
-typedef int (*TPR_MDBGetIMP)(void *, unsigned int, void *, void *);
-typedef int (*TPR_MDBPutIMP)(void *, unsigned int, void *, void *, unsigned int);
-typedef const char *(*TPR_MDBStrerrorIMP)(int);
-
-typedef struct {
-    size_t size;
-    void *data;
-} TPR_MDBVal;
-
 #define TPR_RECONNECT_REQUEST_MAGIC UINT32_C(0x54505452)
 
 typedef struct {
     uint32_t magic;
     uint32_t attempts;
-    uint32_t dbAttempts;
     uint32_t kickIssued;
     uint64_t blockheadID;
     int32_t x;
@@ -937,15 +923,6 @@ static bool TPR_ScheduleSelector(id server, const char *selectorName,
     return true;
 }
 
-static void *TPR_ReadPointerIvar(id object, const char *name) {
-    if (!object || !name) return NULL;
-    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
-    if (!ivar) return NULL;
-    void *value = NULL;
-    memcpy(&value, (char *)object + ivar_getOffset(ivar), sizeof(value));
-    return value;
-}
-
 static bool TPR_ReadUInt32Ivar(id object, const char *name, uint32_t *value) {
     if (!object || !name || !value) return false;
     Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
@@ -1410,23 +1387,128 @@ static bool TPR_NormalisePlayerUUID(const char *input, char *output,
     return length == 32;
 }
 
-static int TPR_UpdateBlockheadRecordInLMDB(id world,
+static id TPR_NativeDatabaseDataForKey(id database, id key) {
+    if (!database || !key) return nil;
+    SEL sel = sel_registerName("dataForKey:");
+    Method method = class_getInstanceMethod(object_getClass(database), sel);
+    if (!method || method_getNumberOfArguments(method) != 3) {
+        fprintf(stderr, "[Teleportation] Database.dataForKey: unavailable or unexpected signature.\n");
+        return nil;
+    }
+    char *returnType = method_copyReturnType(method);
+    char *keyType = method_copyArgumentType(method, 2);
+    bool valid = returnType && returnType[0] == '@' &&
+                 keyType && keyType[0] == '@';
+    free(returnType);
+    free(keyType);
+    if (!valid) {
+        const char *encoding = method_getTypeEncoding(method);
+        fprintf(stderr, "[Teleportation] Database.dataForKey: unexpected encoding: %s.\n",
+                encoding ? encoding : "unavailable");
+        return nil;
+    }
+    return ((TPR_ObjectArgIMP)method_getImplementation(method))(
+        database, sel, key
+    );
+}
+
+static bool TPR_NativeDatabaseSetData(id database, id data, id key) {
+    if (!database || !data || !key) return false;
+    SEL sel = sel_registerName("setData:forKey:");
+    Method method = class_getInstanceMethod(object_getClass(database), sel);
+    if (!method || method_getNumberOfArguments(method) != 4) {
+        fprintf(stderr, "[Teleportation] Database.setData:forKey: unavailable or unexpected signature.\n");
+        return false;
+    }
+    char *returnType = method_copyReturnType(method);
+    char *dataType = method_copyArgumentType(method, 2);
+    char *keyType = method_copyArgumentType(method, 3);
+    bool objectArguments = dataType && dataType[0] == '@' &&
+                           keyType && keyType[0] == '@';
+    const char *encoding = method_getTypeEncoding(method);
+    bool success = false;
+    if (objectArguments && returnType && returnType[0] == 'v') {
+        typedef void (*TPR_SetDataForKeyIMP)(id, SEL, id, id);
+        ((TPR_SetDataForKeyIMP)method_getImplementation(method))(
+            database, sel, data, key
+        );
+        success = true;
+    } else if (objectArguments && returnType &&
+               (returnType[0] == 'C' || returnType[0] == 'c' ||
+                returnType[0] == 'B')) {
+        typedef unsigned char (*TPR_SetDataForKeyBoolIMP)(id, SEL, id, id);
+        success = ((TPR_SetDataForKeyBoolIMP)method_getImplementation(method))(
+            database, sel, data, key
+        ) != 0;
+    }
+    if (!success) {
+        fprintf(stderr, "[Teleportation] Database.setData:forKey: signature validation or write failure (encoding=%s).\n",
+                encoding ? encoding : "unavailable");
+    }
+    free(returnType);
+    free(dataType);
+    free(keyType);
+    return success;
+}
+
+static bool TPR_VerifyNativeDatabaseRecord(id database, id key,
                                            const TPR_ReconnectRequest *request) {
+    id storedData = TPR_NativeDatabaseDataForKey(database, key);
+    const void *rawBytes = NULL;
+    size_t rawLength = 0;
+    if (!TPR_GetFoundationDataBytes(storedData, &rawBytes, &rawLength) ||
+        rawLength > 128U * 1024U * 1024U) {
+        fprintf(stderr, "[Teleportation] Native database read-back missing or oversized.\n");
+        return false;
+    }
+    const unsigned char *plistBytes = (const unsigned char *)rawBytes;
+    size_t plistLength = rawLength;
+    unsigned char *decompressed = NULL;
+    bool wasGzip = rawLength >= 2 &&
+                   plistBytes[0] == 0x1f && plistBytes[1] == 0x8b;
+    if (wasGzip) {
+        if (!TPR_Gunzip(plistBytes, rawLength, &decompressed, &plistLength))
+            return false;
+        plistBytes = decompressed;
+    }
+    unsigned long format = 0;
+    id propertyList = TPR_ParsePropertyList(plistBytes, plistLength, &format);
+    free(decompressed);
+    if (!propertyList || (format != 100UL && format != 200UL)) {
+        fprintf(stderr, "[Teleportation] Native database read-back plist parse failed.\n");
+        return false;
+    }
+    id blockhead = TPR_FindSerializedBlockhead(propertyList, request->blockheadID);
+    int actualX = 0, actualY = 0;
+    bool valid = blockhead &&
+                 TPR_ReadNumberInt(blockhead, "pos_x", &actualX) &&
+                 TPR_ReadNumberInt(blockhead, "pos_y", &actualY) &&
+                 actualX == request->x && actualY == request->y;
+    fprintf(stderr,
+            "[Teleportation] Native database read-back: expected=(%d,%d) actual=(%d,%d) verified=%d.\n",
+            request->x, request->y, actualX, actualY, valid ? 1 : 0);
+    return valid;
+}
+
+/*
+ * Database.getTransaction reuses DatabaseEnvironment.bulkTransaction when
+ * active. Database.finishTransaction does not commit that shared transaction;
+ * the world's normal bulk-save lifecycle owns the commit.
+ */
+static int TPR_UpdateBlockheadRecordInNativeDatabase(
+    id world, const TPR_ReconnectRequest *request) {
     id database = TPR_ObjectIvar(world, "mainDatabase");
     if (!database) {
         fprintf(stderr, "[Teleportation] World.mainDatabase unavailable.\n");
         return 0;
     }
-
     id nameObject = TPR_ObjectIvar(database, "name");
     const char *databaseName = TPR_UTF8(nameObject);
     if (!databaseName || strcmp(databaseName, "main") != 0) {
-        fprintf(stderr,
-                "[Teleportation] Refusing DB name '%s'; expected main.\n",
+        fprintf(stderr, "[Teleportation] Refusing DB name '%s'; expected main.\n",
                 databaseName ? databaseName : "unavailable");
         return 0;
     }
-
     id environmentObject = TPR_ObjectIvar(database, "databaseEnvironment");
     if (!environmentObject)
         environmentObject = TPR_ObjectIvar(world, "databaseEnvironment");
@@ -1434,51 +1516,12 @@ static int TPR_UpdateBlockheadRecordInLMDB(id world,
         fprintf(stderr, "[Teleportation] DatabaseEnvironment unavailable.\n");
         return 0;
     }
-
-    void *environment = TPR_ReadPointerIvar(environmentObject, "env");
-    uint32_t dbi = 0;
-    if (!environment || !TPR_ReadUInt32Ivar(database, "dbi", &dbi)) {
-        fprintf(stderr, "[Teleportation] Could not read LMDB env or DBI.\n");
+    id pathObject = TPR_ObjectIvar(environmentObject, "environmentDirectoryPath");
+    const char *databasePath = TPR_UTF8(pathObject);
+    if (!databasePath || !strstr(databasePath, "world_db")) {
+        fprintf(stderr, "[Teleportation] Refusing non-world_db environment: %s.\n",
+                databasePath ? databasePath : "unavailable");
         return 0;
-    }
-
-    TPR_MDBEnvGetPathIMP envGetPath =
-        (TPR_MDBEnvGetPathIMP)dlsym(RTLD_DEFAULT, "mdb_env_get_path");
-    TPR_MDBTxnBeginIMP txnBegin =
-        (TPR_MDBTxnBeginIMP)dlsym(RTLD_DEFAULT, "mdb_txn_begin");
-    TPR_MDBTxnCommitIMP txnCommit =
-        (TPR_MDBTxnCommitIMP)dlsym(RTLD_DEFAULT, "mdb_txn_commit");
-    TPR_MDBTxnAbortIMP txnAbort =
-        (TPR_MDBTxnAbortIMP)dlsym(RTLD_DEFAULT, "mdb_txn_abort");
-    TPR_MDBGetIMP dbGet =
-        (TPR_MDBGetIMP)dlsym(RTLD_DEFAULT, "mdb_get");
-    TPR_MDBPutIMP dbPut =
-        (TPR_MDBPutIMP)dlsym(RTLD_DEFAULT, "mdb_put");
-    TPR_MDBStrerrorIMP dbStrerror =
-        (TPR_MDBStrerrorIMP)dlsym(RTLD_DEFAULT, "mdb_strerror");
-    if (!envGetPath || !txnBegin || !txnCommit || !txnAbort ||
-        !dbGet || !dbPut || !dbStrerror) {
-        fprintf(stderr, "[Teleportation] LMDB API exports unavailable.\n");
-        return 0;
-    }
-
-    const char *databasePath = NULL;
-    int pathResult = envGetPath(environment, &databasePath);
-    fprintf(stderr,
-            "[Teleportation] Main DB name=%s dbi=%u env=%p path=%s.\n",
-            databaseName, dbi, environment,
-            pathResult == 0 && databasePath ? databasePath : "unavailable");
-    if (pathResult != 0 || !databasePath ||
-        !strstr(databasePath, "world_db")) {
-        fprintf(stderr,
-                "[Teleportation] Refusing non-world_db LMDB environment.\n");
-        return 0;
-    }
-
-    if (TPR_ReadPointerIvar(environmentObject, "bulkTransaction")) {
-        fprintf(stderr,
-                "[Teleportation] World DB bulk transaction is active; retrying.\n");
-        return 2;
     }
 
     char uuid[65];
@@ -1486,52 +1529,45 @@ static int TPR_UpdateBlockheadRecordInLMDB(id world,
         fprintf(stderr, "[Teleportation] Invalid player UUID in request.\n");
         return 0;
     }
-
     char keyBuffer[96];
     int keyLength = snprintf(keyBuffer, sizeof(keyBuffer), "%s_blockheads", uuid);
     if (keyLength <= 0 || (size_t)keyLength >= sizeof(keyBuffer)) return 0;
-
-    void *transaction = NULL;
-    int status = txnBegin(environment, NULL, 0, &transaction);
-    if (status != 0 || !transaction) {
-        fprintf(stderr, "[Teleportation] mdb_txn_begin failed: %d (%s).\n",
-                status, dbStrerror(status));
+    id key = TPR_String(keyBuffer);
+    if (!key) {
+        fprintf(stderr, "[Teleportation] Could not construct native database key.\n");
         return 0;
     }
 
-    TPR_MDBVal key = {(size_t)keyLength, keyBuffer};
-    TPR_MDBVal value = {0, NULL};
-    status = dbGet(transaction, dbi, &key, &value);
-    if (status != 0 || !value.data || value.size == 0) {
-        fprintf(stderr, "[Teleportation] mdb_get failed: %d (%s).\n",
-                status, dbStrerror(status));
-        txnAbort(transaction);
+    fprintf(stderr,
+            "[Teleportation] Native Database API: name=%s path=%s bulkTransaction=%s.\n",
+            databaseName, databasePath,
+            TPR_ObjectIvar(environmentObject, "bulkTransaction")
+                ? "active" : "inactive");
+
+    id storedData = TPR_NativeDatabaseDataForKey(database, key);
+    const void *rawBytes = NULL;
+    size_t rawLength = 0;
+    if (!TPR_GetFoundationDataBytes(storedData, &rawBytes, &rawLength)) {
+        fprintf(stderr, "[Teleportation] Database.dataForKey: could not read %s.\n",
+                keyBuffer);
         return 0;
     }
-    if (value.size > 128U * 1024U * 1024U) {
+    if (rawLength > 128U * 1024U * 1024U) {
         fprintf(stderr, "[Teleportation] Blockhead record too large: %zu bytes.\n",
-                value.size);
-        txnAbort(transaction);
+                rawLength);
         return 0;
     }
 
-    const unsigned char *raw = (const unsigned char *)value.data;
-    size_t rawLength = value.size;
+    const unsigned char *raw = (const unsigned char *)rawBytes;
     bool wasGzip = rawLength >= 2 && raw[0] == 0x1f && raw[1] == 0x8b;
     unsigned char *plistBytes = NULL;
     size_t plistLength = 0;
-
     if (wasGzip) {
-        if (!TPR_Gunzip(raw, rawLength, &plistBytes, &plistLength)) {
-            txnAbort(transaction);
+        if (!TPR_Gunzip(raw, rawLength, &plistBytes, &plistLength))
             return 0;
-        }
     } else {
         plistBytes = malloc(rawLength);
-        if (!plistBytes) {
-            txnAbort(transaction);
-            return 0;
-        }
+        if (!plistBytes) return 0;
         memcpy(plistBytes, raw, rawLength);
         plistLength = rawLength;
     }
@@ -1546,37 +1582,26 @@ static int TPR_UpdateBlockheadRecordInLMDB(id world,
     bool xmlPlist = plistLength - offset >= 5 &&
                     memcmp(plistBytes + offset, "<?xml", 5) == 0;
     if (!binaryPlist && !xmlPlist) {
-        fprintf(stderr,
-                "[Teleportation] Unsupported plist header: %02x %02x %02x %02x.\n",
+        fprintf(stderr, "[Teleportation] Unsupported plist header: %02x %02x %02x %02x.\n",
                 plistLength > 0 ? plistBytes[0] : 0,
                 plistLength > 1 ? plistBytes[1] : 0,
                 plistLength > 2 ? plistBytes[2] : 0,
                 plistLength > 3 ? plistBytes[3] : 0);
         free(plistBytes);
-        txnAbort(transaction);
         return 0;
     }
-
     unsigned long format = 0;
     id propertyList = TPR_ParsePropertyList(plistBytes, plistLength, &format);
     free(plistBytes);
-    if (!propertyList) {
-        txnAbort(transaction);
-        return 0;
-    }
-
+    if (!propertyList) return 0;
     unsigned long expectedFormat = binaryPlist ? 200UL : 100UL;
     if (format != expectedFormat) {
         fprintf(stderr, "[Teleportation] Unexpected plist format %lu.\n", format);
-        txnAbort(transaction);
         return 0;
     }
-
     if (!TPR_UpdateSerializedBlockhead(propertyList, request->blockheadID,
-                                       request->x, request->y)) {
-        txnAbort(transaction);
+                                       request->x, request->y))
         return 0;
-    }
 
     id serialisedData = TPR_SerializePropertyList(propertyList, format);
     const void *serialisedBytes = NULL;
@@ -1584,7 +1609,6 @@ static int TPR_UpdateBlockheadRecordInLMDB(id world,
     if (!TPR_GetFoundationDataBytes(serialisedData, &serialisedBytes,
                                     &serialisedLength)) {
         fprintf(stderr, "[Teleportation] Could not obtain serialised plist bytes.\n");
-        txnAbort(transaction);
         return 0;
     }
 
@@ -1592,41 +1616,36 @@ static int TPR_UpdateBlockheadRecordInLMDB(id world,
     size_t storedLength = 0;
     if (wasGzip) {
         if (!TPR_Gzip(serialisedBytes, serialisedLength,
-                      &storedBytes, &storedLength)) {
-            txnAbort(transaction);
+                      &storedBytes, &storedLength))
             return 0;
-        }
     } else {
         storedBytes = malloc(serialisedLength);
-        if (!storedBytes) {
-            txnAbort(transaction);
-            return 0;
-        }
+        if (!storedBytes) return 0;
         memcpy(storedBytes, serialisedBytes, serialisedLength);
         storedLength = serialisedLength;
     }
-
-    TPR_MDBVal newValue = {storedLength, storedBytes};
-    status = dbPut(transaction, dbi, &key, &newValue, 0);
+    id replacementData = TPR_CreateFoundationData(storedBytes, storedLength, false);
     free(storedBytes);
-    if (status != 0) {
-        fprintf(stderr, "[Teleportation] mdb_put failed: %d (%s).\n",
-                status, dbStrerror(status));
-        txnAbort(transaction);
+    if (!replacementData) {
+        fprintf(stderr, "[Teleportation] Could not create NSData for native database write.\n");
         return 0;
     }
 
-    status = txnCommit(transaction);
-    if (status != 0) {
-        fprintf(stderr, "[Teleportation] mdb_txn_commit failed: %d (%s).\n",
-                status, dbStrerror(status));
+    bool bulkTransactionActive =
+        TPR_ObjectIvar(environmentObject, "bulkTransaction") != nil;
+    if (!TPR_NativeDatabaseSetData(database, replacementData, key))
+        return 0;
+    if (!TPR_VerifyNativeDatabaseRecord(database, key, request)) {
+        fprintf(stderr,
+                "[Teleportation] Native Database.setData:forKey: read-back did not verify.\n");
         return 0;
     }
 
     fprintf(stderr,
-            "[Teleportation] LMDB committed %s: Blockhead %llu -> (%d,%d), %zu bytes.\n",
+            "[Teleportation] Native Database API updated %s: Blockhead %llu -> (%d,%d), %zu bytes; read-back verified; bulk transaction %s.\n",
             keyBuffer, (unsigned long long)request->blockheadID,
-            request->x, request->y, storedLength);
+            request->x, request->y, storedLength,
+            bulkTransactionActive ? "owned by World" : "committed independently");
     return 1;
 }
 
@@ -1744,7 +1763,7 @@ static void TPR_WaitForDisconnect(id server, SEL selector, id requestObject) {
     int connectionState = TPR_GetConnectionState(server, clientID);
     if (connectionState < 0) {
         fprintf(stderr,
-                "[Teleportation] Cannot verify connection state; refusing to write LMDB while disconnect status is unknown.\n");
+                "[Teleportation] Cannot verify connection state; refusing to write while disconnect status is unknown.\n");
         TPR_ReleaseReconnectRequest(requestObject);
         TPR_DrainPool(pool);
         return;
@@ -1775,7 +1794,7 @@ static void TPR_WaitForDisconnect(id server, SEL selector, id requestObject) {
     if (!TPR_ScheduleSelector(server, "tpmod_commitReconnectTeleport:",
                               (IMP)TPR_CommitTeleportAfterDisconnect,
                               requestObject, 0.25)) {
-        fprintf(stderr, "[Teleportation] Could not schedule LMDB write.\n");
+        fprintf(stderr, "[Teleportation] Could not schedule database update.\n");
         TPR_ReleaseReconnectRequest(requestObject);
     }
     TPR_DrainPool(pool);
@@ -1787,7 +1806,7 @@ static void TPR_CommitTeleportAfterDisconnect(id server, SEL selector,
     id pool = TPR_CreatePool();
     TPR_ReconnectRequest *request = TPR_GetReconnectRequest(requestObject);
     if (!request) {
-        fprintf(stderr, "[Teleportation] Invalid pending request in LMDB callback.\n");
+        fprintf(stderr, "[Teleportation] Invalid pending request in database callback.\n");
         TPR_ReleaseReconnectRequest(requestObject);
         TPR_DrainPool(pool);
         return;
@@ -1797,37 +1816,23 @@ static void TPR_CommitTeleportAfterDisconnect(id server, SEL selector,
     int connectionState = TPR_GetConnectionState(server, clientID);
     if (connectionState != 0) {
         fprintf(stderr,
-                "[Teleportation] Connection state is %s before LMDB write; refusing to race a live/unknown session.\n",
+                "[Teleportation] Connection state is %s before database write; refusing to race a live/unknown session.\n",
                 connectionState > 0 ? "connected" : "unknown");
         TPR_ReleaseReconnectRequest(requestObject);
         TPR_DrainPool(pool);
         return;
     }
 
-    int result = TPR_UpdateBlockheadRecordInLMDB(TPR_GetWorld(server), request);
-    if (result == 2) {
-        request->dbAttempts++;
-        if (request->dbAttempts < 200 &&
-            TPR_ScheduleSelector(server, "tpmod_commitReconnectTeleport:",
-                                 (IMP)TPR_CommitTeleportAfterDisconnect,
-                                 requestObject, 0.1)) {
-            TPR_DrainPool(pool);
-            return;
-        }
+    int result = TPR_UpdateBlockheadRecordInNativeDatabase(
+        TPR_GetWorld(server), request
+    );
+    if (result == 1) {
         fprintf(stderr,
-                "[Teleportation] Database bulk transaction did not clear; aborting.\n");
-    } else if (result == 1) {
-        fprintf(stderr,
-                "[Teleportation] Teleport saved for %s at (%d,%d). Reconnect now.\n",
+                "[Teleportation] Record updated through native Database API for %s at (%d,%d).\n",
                 request->playerName, request->x, request->y);
-        char message[220];
-        snprintf(message, sizeof(message),
-                 "[Teleport] Teleport saved for %s at (%d,%d). Reconnect now.",
-                 request->playerName, request->x, request->y);
-        TPR_SendMessage(server, message);
     } else {
         fprintf(stderr,
-                "[Teleportation] LMDB update failed for %s; see diagnostic above.\n",
+                "[Teleportation] Native database update failed for %s; see diagnostics above.\n",
                 request->playerName);
     }
 
