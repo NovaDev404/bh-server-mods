@@ -20,6 +20,8 @@
 #include <strings.h>
 #include <ctype.h>
 #include <unistd.h>
+#include <limits.h>
+#include <zlib.h>
 #include <pthread.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -49,6 +51,45 @@ typedef const char *(*TPT_UTF8IMP)(id, SEL);
 typedef id (*TPT_AllocIMP)(id, SEL);
 typedef id (*TPT_InitIMP)(id, SEL);
 typedef void (*TPT_DrainIMP)(id, SEL);
+typedef void (*TPT_SetObjectObjectIMP)(id, SEL, id, id);
+typedef void (*TPT_ArrayAddObjectIMP)(id, SEL, id);
+typedef const void *(*TPT_DataBytesIMP)(id, SEL);
+typedef void *(*TPT_DataMutableBytesIMP)(id, SEL);
+typedef unsigned long (*TPT_DataLengthIMP)(id, SEL);
+typedef id (*TPT_DataFactoryIMP)(id, SEL, const void *, unsigned long);
+typedef id (*TPT_NumberIntFactoryIMP)(id, SEL, int);
+typedef id (*TPT_NumberDoubleFactoryIMP)(id, SEL, double);
+typedef unsigned long long (*TPT_UInt64ValueIMP)(id, SEL);
+typedef long long (*TPT_Int64ValueIMP)(id, SEL);
+typedef int (*TPT_IntValueIMP)(id, SEL);
+typedef id (*TPT_ParsePropertyListIMP)(id, SEL, id, unsigned long,
+                                       unsigned long *, id *);
+typedef id (*TPT_SerializePropertyListIMP)(id, SEL, id, unsigned long,
+                                           unsigned long, id *);
+typedef int (*TPT_MDBEnvGetPathIMP)(void *, const char **);
+typedef int (*TPT_MDBTxnBeginIMP)(void *, void *, unsigned int, void **);
+typedef int (*TPT_MDBTxnCommitIMP)(void *);
+typedef void (*TPT_MDBTxnAbortIMP)(void *);
+typedef int (*TPT_MDBGetIMP)(void *, unsigned int, void *, void *);
+typedef int (*TPT_MDBPutIMP)(void *, unsigned int, void *, void *, unsigned int);
+typedef const char *(*TPT_MDBStrerrorIMP)(int);
+
+typedef struct {
+    size_t size;
+    void *data;
+} TPT_MDBVal;
+
+#define TPT_RECONNECT_REQUEST_MAGIC UINT32_C(0x54505452)
+
+typedef struct {
+    uint32_t magic;
+    uint32_t attempts;
+    uint64_t blockheadID;
+    int32_t x;
+    int32_t y;
+    char playerUUID[65];
+    char playerName[128];
+} TPT_ReconnectRequest;
 
 static TPT_CommandIMP TPT_RealCommand = NULL;
 static TPT_ChatIMP TPT_RealChat = NULL;
@@ -634,112 +675,838 @@ static bool TPT_ScheduleSelector(id server, const char *selectorName,
     return true;
 }
 
-static void TPT_ApplyTeleportAfterDisconnect(id server, SEL selector,
-                                             id clientID) {
+static void *TPT_ReadPointerIvar(id object, const char *name) {
+    if (!object || !name) return NULL;
+    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+    if (!ivar) return NULL;
+    void *value = NULL;
+    memcpy(&value, (char *)object + ivar_getOffset(ivar), sizeof(value));
+    return value;
+}
+
+static bool TPT_ReadUInt32Ivar(id object, const char *name, uint32_t *value) {
+    if (!object || !name || !value) return false;
+    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+    if (!ivar) return false;
+    const char *encoding = ivar_getTypeEncoding(ivar);
+    if (encoding && encoding[0] != 'I' && encoding[0] != 'i' &&
+        encoding[0] != 'L' && encoding[0] != 'l') {
+        fprintf(stderr, "[TPReconnectTest] Ivar %s has unexpected encoding %s.\n",
+                name, encoding);
+        return false;
+    }
+    memcpy(value, (char *)object + ivar_getOffset(ivar), sizeof(*value));
+    return true;
+}
+
+static bool TPT_ReadUInt64Ivar(id object, const char *name, uint64_t *value) {
+    if (!object || !name || !value) return false;
+    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+    if (!ivar) return false;
+    const char *encoding = ivar_getTypeEncoding(ivar);
+    if (encoding && encoding[0] != 'Q' && encoding[0] != 'q' &&
+        encoding[0] != 'L' && encoding[0] != 'l') {
+        fprintf(stderr, "[TPReconnectTest] Ivar %s has unexpected encoding %s.\n",
+                name, encoding);
+        return false;
+    }
+    memcpy(value, (char *)object + ivar_getOffset(ivar), sizeof(*value));
+    return true;
+}
+
+static id TPT_CreateFoundationData(const void *bytes, size_t length,
+                                   bool mutableData) {
+    if (!bytes || !length || length > ULONG_MAX) return nil;
+    Class cls = objc_getClass(mutableData ? "NSMutableData" : "NSData");
+    if (!cls) return nil;
+    SEL sel = sel_registerName("dataWithBytes:length:");
+    IMP imp = objc_msg_lookup((id)cls, sel);
+    return imp ? ((TPT_DataFactoryIMP)imp)(
+        (id)cls, sel, bytes, (unsigned long)length
+    ) : nil;
+}
+
+static bool TPT_GetFoundationDataBytes(id data, const void **bytes,
+                                       size_t *length) {
+    if (!data || !bytes || !length) return false;
+    SEL bytesSel = sel_registerName("bytes");
+    SEL lengthSel = sel_registerName("length");
+    IMP bytesImp = objc_msg_lookup(data, bytesSel);
+    IMP lengthImp = objc_msg_lookup(data, lengthSel);
+    if (!bytesImp || !lengthImp) return false;
+    *bytes = ((TPT_DataBytesIMP)bytesImp)(data, bytesSel);
+    *length = (size_t)((TPT_DataLengthIMP)lengthImp)(data, lengthSel);
+    return *bytes != NULL && *length > 0;
+}
+
+static bool TPT_Gunzip(const unsigned char *input, size_t inputLength,
+                       unsigned char **output, size_t *outputLength) {
+    if (!input || !inputLength || !output || !outputLength ||
+        inputLength > UINT_MAX || inputLength > 128U * 1024U * 1024U)
+        return false;
+
+    z_stream stream;
+    memset(&stream, 0, sizeof(stream));
+    int status = inflateInit2(&stream, MAX_WBITS + 16);
+    if (status != Z_OK) {
+        fprintf(stderr, "[TPReconnectTest] inflateInit2 failed: %d.\n", status);
+        return false;
+    }
+
+    size_t capacity = inputLength * 2 + 65536;
+    if (capacity < 65536) capacity = 65536;
+    if (capacity > 256U * 1024U * 1024U)
+        capacity = 256U * 1024U * 1024U;
+    unsigned char *buffer = malloc(capacity);
+    if (!buffer) {
+        inflateEnd(&stream);
+        return false;
+    }
+
+    stream.next_in = (Bytef *)input;
+    stream.avail_in = (uInt)inputLength;
+
+    while (true) {
+        size_t produced = (size_t)stream.total_out;
+        if (produced >= capacity) {
+            if (capacity >= 256U * 1024U * 1024U) {
+                status = Z_MEM_ERROR;
+                break;
+            }
+            size_t nextCapacity = capacity * 2;
+            if (nextCapacity > 256U * 1024U * 1024U)
+                nextCapacity = 256U * 1024U * 1024U;
+            unsigned char *next = realloc(buffer, nextCapacity);
+            if (!next) {
+                status = Z_MEM_ERROR;
+                break;
+            }
+            buffer = next;
+            capacity = nextCapacity;
+        }
+        stream.next_out = buffer + produced;
+        stream.avail_out = (uInt)(capacity - produced);
+        status = inflate(&stream, Z_NO_FLUSH);
+        if (status == Z_STREAM_END) break;
+        if (status != Z_OK) break;
+        if (stream.avail_in == 0 && stream.avail_out != 0) {
+            status = Z_DATA_ERROR;
+            break;
+        }
+    }
+
+    size_t produced = (size_t)stream.total_out;
+    inflateEnd(&stream);
+    if (status != Z_STREAM_END || produced == 0) {
+        fprintf(stderr,
+                "[TPReconnectTest] Gzip decompression failed: status=%d input=%zu output=%zu.\n",
+                status, inputLength, produced);
+        free(buffer);
+        return false;
+    }
+
+    *output = buffer;
+    *outputLength = produced;
+    return true;
+}
+
+static bool TPT_Gzip(const unsigned char *input, size_t inputLength,
+                     unsigned char **output, size_t *outputLength) {
+    if (!input || !inputLength || !output || !outputLength ||
+        inputLength > UINT_MAX || inputLength > 128U * 1024U * 1024U)
+        return false;
+
+    z_stream stream;
+    memset(&stream, 0, sizeof(stream));
+    int status = deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
+                              MAX_WBITS + 16, 8, Z_DEFAULT_STRATEGY);
+    if (status != Z_OK) {
+        fprintf(stderr, "[TPReconnectTest] deflateInit2 failed: %d.\n", status);
+        return false;
+    }
+
+    size_t capacity = inputLength + inputLength / 8 + 65536;
+    if (capacity < 65536) capacity = 65536;
+    unsigned char *buffer = malloc(capacity);
+    if (!buffer) {
+        deflateEnd(&stream);
+        return false;
+    }
+
+    stream.next_in = (Bytef *)input;
+    stream.avail_in = (uInt)inputLength;
+
+    while (true) {
+        size_t produced = (size_t)stream.total_out;
+        if (produced >= capacity) {
+            if (capacity >= 256U * 1024U * 1024U) {
+                status = Z_MEM_ERROR;
+                break;
+            }
+            size_t nextCapacity = capacity * 2;
+            if (nextCapacity > 256U * 1024U * 1024U)
+                nextCapacity = 256U * 1024U * 1024U;
+            unsigned char *next = realloc(buffer, nextCapacity);
+            if (!next) {
+                status = Z_MEM_ERROR;
+                break;
+            }
+            buffer = next;
+            capacity = nextCapacity;
+        }
+        stream.next_out = buffer + produced;
+        stream.avail_out = (uInt)(capacity - produced);
+        status = deflate(&stream, Z_FINISH);
+        if (status == Z_STREAM_END) break;
+        if (status != Z_OK) break;
+    }
+
+    size_t produced = (size_t)stream.total_out;
+    deflateEnd(&stream);
+    if (status != Z_STREAM_END || produced == 0) {
+        fprintf(stderr,
+                "[TPReconnectTest] Gzip compression failed: status=%d input=%zu output=%zu.\n",
+                status, inputLength, produced);
+        free(buffer);
+        return false;
+    }
+
+    *output = buffer;
+    *outputLength = produced;
+    return true;
+}
+
+static id TPT_ParsePropertyList(const unsigned char *bytes, size_t length,
+                                unsigned long *format) {
+    if (!bytes || !length || length > ULONG_MAX) return nil;
+    Class cls = objc_getClass("NSPropertyListSerialization");
+    if (!cls) return nil;
+
+    SEL sel = sel_registerName("propertyListWithData:options:format:error:");
+    Method method = class_getClassMethod(cls, sel);
+    if (!method || method_getNumberOfArguments(method) != 6) {
+        fprintf(stderr, "[TPReconnectTest] Plist parser unavailable.\n");
+        return nil;
+    }
+
+    id data = TPT_CreateFoundationData(bytes, length, false);
+    if (!data) return nil;
+
+    unsigned long parsedFormat = 0;
+    id error = nil;
+    id result = ((TPT_ParsePropertyListIMP)method_getImplementation(method))(
+        (id)cls, sel, data, 2, &parsedFormat, &error
+    );
+    if (!result) {
+        const char *description = TPT_UTF8(error);
+        fprintf(stderr, "[TPReconnectTest] Plist parse failed: %s.\n",
+                description ? description : "unknown Foundation error");
+        return nil;
+    }
+    if (format) *format = parsedFormat;
+    return result;
+}
+
+static id TPT_SerializePropertyList(id propertyList, unsigned long format) {
+    if (!propertyList) return nil;
+    Class cls = objc_getClass("NSPropertyListSerialization");
+    if (!cls) return nil;
+
+    SEL sel = sel_registerName("dataWithPropertyList:format:options:error:");
+    Method method = class_getClassMethod(cls, sel);
+    if (!method || method_getNumberOfArguments(method) != 6) {
+        fprintf(stderr, "[TPReconnectTest] Plist writer unavailable.\n");
+        return nil;
+    }
+
+    id error = nil;
+    id result = ((TPT_SerializePropertyListIMP)method_getImplementation(method))(
+        (id)cls, sel, propertyList, format, 0, &error
+    );
+    if (!result) {
+        const char *description = TPT_UTF8(error);
+        fprintf(stderr, "[TPReconnectTest] Plist serialisation failed: %s.\n",
+                description ? description : "unknown Foundation error");
+    }
+    return result;
+}
+
+static id TPT_DictionaryValue(id dictionary, id key) {
+    if (!dictionary || !key) return nil;
+    SEL sel = sel_registerName("objectForKey:");
+    Method method = class_getInstanceMethod(object_getClass(dictionary), sel);
+    return method ? ((TPT_ObjectArgIMP)method_getImplementation(method))(
+        dictionary, sel, key
+    ) : nil;
+}
+
+static bool TPT_NumberToUInt64(id number, uint64_t *value) {
+    if (!number || !value) return false;
+
+    SEL sel = sel_registerName("unsignedLongLongValue");
+    Method method = class_getInstanceMethod(object_getClass(number), sel);
+    if (method) {
+        *value = (uint64_t)((TPT_UInt64ValueIMP)
+            method_getImplementation(method))(number, sel);
+        return true;
+    }
+
+    sel = sel_registerName("longLongValue");
+    method = class_getInstanceMethod(object_getClass(number), sel);
+    if (!method) return false;
+
+    long long signedValue = ((TPT_Int64ValueIMP)
+        method_getImplementation(method))(number, sel);
+    if (signedValue < 0) return false;
+    *value = (uint64_t)signedValue;
+    return true;
+}
+
+static id TPT_UnwrapSerializedObject(id object) {
+    if (!object) return nil;
+    id uniqueKey = TPT_String("uniqueID");
+    if (TPT_DictionaryValue(object, uniqueKey)) return object;
+
+    SEL countSel = sel_registerName("count");
+    SEL indexSel = sel_registerName("objectAtIndex:");
+    Method countMethod = class_getInstanceMethod(object_getClass(object), countSel);
+    Method indexMethod = class_getInstanceMethod(object_getClass(object), indexSel);
+    if (!countMethod || !indexMethod) return nil;
+
+    unsigned long count = ((TPT_CountIMP)
+        method_getImplementation(countMethod))(object, countSel);
+    if (count != 1) return nil;
+
+    id inner = ((TPT_ArrayAtIndexIMP)
+        method_getImplementation(indexMethod))(object, indexSel, 0);
+    return inner && TPT_DictionaryValue(inner, uniqueKey) ? inner : nil;
+}
+
+static id TPT_FindSerializedBlockhead(id propertyList, uint64_t wantedID) {
+    id dynamicObjects = TPT_DictionaryValue(
+        propertyList, TPT_String("dynamicObjects")
+    );
+    if (!dynamicObjects) {
+        fprintf(stderr, "[TPReconnectTest] Plist has no dynamicObjects key.\n");
+        return nil;
+    }
+
+    SEL countSel = sel_registerName("count");
+    SEL indexSel = sel_registerName("objectAtIndex:");
+    Method countMethod = class_getInstanceMethod(object_getClass(dynamicObjects),
+                                                  countSel);
+    Method indexMethod = class_getInstanceMethod(object_getClass(dynamicObjects),
+                                                  indexSel);
+    if (!countMethod || !indexMethod) {
+        fprintf(stderr, "[TPReconnectTest] dynamicObjects is not an array.\n");
+        return nil;
+    }
+
+    unsigned long count = ((TPT_CountIMP)
+        method_getImplementation(countMethod))(dynamicObjects, countSel);
+    if (count > 100000) {
+        fprintf(stderr, "[TPReconnectTest] Refusing dynamicObjects count %lu.\n",
+                count);
+        return nil;
+    }
+
+    id uniqueKey = TPT_String("uniqueID");
+    for (unsigned long i = 0; i < count; i++) {
+        id object = ((TPT_ArrayAtIndexIMP)
+            method_getImplementation(indexMethod))(dynamicObjects, indexSel, i);
+        id candidate = TPT_UnwrapSerializedObject(object);
+        if (!candidate) continue;
+
+        uint64_t uniqueID = 0;
+        id number = TPT_DictionaryValue(candidate, uniqueKey);
+        if (TPT_NumberToUInt64(number, &uniqueID) && uniqueID == wantedID)
+            return candidate;
+    }
+
+    fprintf(stderr,
+            "[TPReconnectTest] Blockhead uniqueID %llu not found in %lu dynamic objects.\n",
+            (unsigned long long)wantedID, count);
+    return nil;
+}
+
+static bool TPT_ReadNumberInt(id dictionary, const char *keyName, int *value) {
+    if (!dictionary || !keyName || !value) return false;
+    id number = TPT_DictionaryValue(dictionary, TPT_String(keyName));
+    if (!number) return false;
+
+    SEL sel = sel_registerName("intValue");
+    Method method = class_getInstanceMethod(object_getClass(number), sel);
+    if (!method) return false;
+
+    *value = ((TPT_IntValueIMP)method_getImplementation(method))(number, sel);
+    return true;
+}
+
+static bool TPT_UpdateSerializedBlockhead(id propertyList, uint64_t blockheadID,
+                                          int32_t x, int32_t y) {
+    id blockhead = TPT_FindSerializedBlockhead(propertyList, blockheadID);
+    if (!blockhead) return false;
+
+    SEL setSel = sel_registerName("setObject:forKey:");
+    Method setMethod = class_getInstanceMethod(object_getClass(blockhead), setSel);
+    if (!setMethod) {
+        fprintf(stderr, "[TPReconnectTest] Parsed Blockhead dictionary is immutable.\n");
+        return false;
+    }
+
+    Class numberClass = objc_getClass("NSNumber");
+    if (!numberClass) return false;
+    SEL intSel = sel_registerName("numberWithInt:");
+    SEL doubleSel = sel_registerName("numberWithDouble:");
+    IMP intImp = objc_msg_lookup((id)numberClass, intSel);
+    IMP doubleImp = objc_msg_lookup((id)numberClass, doubleSel);
+    if (!intImp || !doubleImp) return false;
+
+    id numberX = ((TPT_NumberIntFactoryIMP)intImp)((id)numberClass, intSel, x);
+    id numberY = ((TPT_NumberIntFactoryIMP)intImp)((id)numberClass, intSel, y);
+    if (!numberX || !numberY) return false;
+
+    int beforeX = 0, beforeY = 0;
+    TPT_ReadNumberInt(blockhead, "pos_x", &beforeX);
+    TPT_ReadNumberInt(blockhead, "pos_y", &beforeY);
+
+    id posXKey = TPT_String("pos_x");
+    id posYKey = TPT_String("pos_y");
+    id floatPosKey = TPT_String("floatPos");
+    if (!posXKey || !posYKey || !floatPosKey) return false;
+
+    ((TPT_SetObjectObjectIMP)method_getImplementation(setMethod))(
+        blockhead, setSel, numberX, posXKey
+    );
+    ((TPT_SetObjectObjectIMP)method_getImplementation(setMethod))(
+        blockhead, setSel, numberY, posYKey
+    );
+
+    if (TPT_DictionaryValue(blockhead, floatPosKey)) {
+        Class arrayClass = objc_getClass("NSMutableArray");
+        if (!arrayClass) return false;
+        SEL arraySel = sel_registerName("array");
+        IMP arrayImp = objc_msg_lookup((id)arrayClass, arraySel);
+        if (!arrayImp) return false;
+
+        id floatArray = ((TPT_ObjectGetterIMP)arrayImp)((id)arrayClass, arraySel);
+        if (!floatArray) return false;
+        SEL addSel = sel_registerName("addObject:");
+        Method addMethod = class_getInstanceMethod(object_getClass(floatArray), addSel);
+        if (!addMethod) return false;
+
+        id floatX = ((TPT_NumberDoubleFactoryIMP)doubleImp)(
+            (id)numberClass, doubleSel, (double)x
+        );
+        id floatY = ((TPT_NumberDoubleFactoryIMP)doubleImp)(
+            (id)numberClass, doubleSel, (double)y
+        );
+        if (!floatX || !floatY) return false;
+
+        ((TPT_ArrayAddObjectIMP)method_getImplementation(addMethod))(
+            floatArray, addSel, floatX
+        );
+        ((TPT_ArrayAddObjectIMP)method_getImplementation(addMethod))(
+            floatArray, addSel, floatY
+        );
+        ((TPT_SetObjectObjectIMP)method_getImplementation(setMethod))(
+            blockhead, setSel, floatArray, floatPosKey
+        );
+    }
+
+    int actualX = 0, actualY = 0;
+    bool valid = TPT_ReadNumberInt(blockhead, "pos_x", &actualX) &&
+                 TPT_ReadNumberInt(blockhead, "pos_y", &actualY) &&
+                 actualX == x && actualY == y;
+    fprintf(stderr,
+            "[TPReconnectTest] Record coordinates: (%d,%d) -> (%d,%d), verified=%d.\n",
+            beforeX, beforeY, actualX, actualY, valid ? 1 : 0);
+    return valid;
+}
+
+static bool TPT_NormalisePlayerUUID(const char *input, char *output,
+                                    size_t outputSize) {
+    if (!input || !output || outputSize < 33) return false;
+    size_t length = 0;
+    for (const char *p = input; *p; p++) {
+        if (*p == '-') continue;
+        if (!isxdigit((unsigned char)*p) || length >= outputSize - 1)
+            return false;
+        output[length++] = (char)tolower((unsigned char)*p);
+    }
+    output[length] = '\0';
+    return length == 32;
+}
+
+static int TPT_UpdateBlockheadRecordInLMDB(id world,
+                                           const TPT_ReconnectRequest *request) {
+    id database = TPT_ObjectIvar(world, "mainDatabase");
+    if (!database) {
+        fprintf(stderr, "[TPReconnectTest] World.mainDatabase unavailable.\n");
+        return 0;
+    }
+
+    id nameObject = TPT_ObjectIvar(database, "name");
+    const char *databaseName = TPT_UTF8(nameObject);
+    if (!databaseName || strcmp(databaseName, "main") != 0) {
+        fprintf(stderr,
+                "[TPReconnectTest] Refusing DB name '%s'; expected main.\n",
+                databaseName ? databaseName : "unavailable");
+        return 0;
+    }
+
+    id environmentObject = TPT_ObjectIvar(database, "databaseEnvironment");
+    if (!environmentObject)
+        environmentObject = TPT_ObjectIvar(world, "databaseEnvironment");
+    if (!environmentObject) {
+        fprintf(stderr, "[TPReconnectTest] DatabaseEnvironment unavailable.\n");
+        return 0;
+    }
+
+    void *environment = TPT_ReadPointerIvar(environmentObject, "env");
+    uint32_t dbi = 0;
+    if (!environment || !TPT_ReadUInt32Ivar(database, "dbi", &dbi)) {
+        fprintf(stderr, "[TPReconnectTest] Could not read LMDB env or DBI.\n");
+        return 0;
+    }
+
+    TPT_MDBEnvGetPathIMP envGetPath =
+        (TPT_MDBEnvGetPathIMP)dlsym(RTLD_DEFAULT, "mdb_env_get_path");
+    TPT_MDBTxnBeginIMP txnBegin =
+        (TPT_MDBTxnBeginIMP)dlsym(RTLD_DEFAULT, "mdb_txn_begin");
+    TPT_MDBTxnCommitIMP txnCommit =
+        (TPT_MDBTxnCommitIMP)dlsym(RTLD_DEFAULT, "mdb_txn_commit");
+    TPT_MDBTxnAbortIMP txnAbort =
+        (TPT_MDBTxnAbortIMP)dlsym(RTLD_DEFAULT, "mdb_txn_abort");
+    TPT_MDBGetIMP dbGet =
+        (TPT_MDBGetIMP)dlsym(RTLD_DEFAULT, "mdb_get");
+    TPT_MDBPutIMP dbPut =
+        (TPT_MDBPutIMP)dlsym(RTLD_DEFAULT, "mdb_put");
+    TPT_MDBStrerrorIMP dbStrerror =
+        (TPT_MDBStrerrorIMP)dlsym(RTLD_DEFAULT, "mdb_strerror");
+    if (!envGetPath || !txnBegin || !txnCommit || !txnAbort ||
+        !dbGet || !dbPut || !dbStrerror) {
+        fprintf(stderr, "[TPReconnectTest] LMDB API exports unavailable.\n");
+        return 0;
+    }
+
+    const char *databasePath = NULL;
+    int pathResult = envGetPath(environment, &databasePath);
+    fprintf(stderr,
+            "[TPReconnectTest] Main DB name=%s dbi=%u env=%p path=%s.\n",
+            databaseName, dbi, environment,
+            pathResult == 0 && databasePath ? databasePath : "unavailable");
+    if (pathResult != 0 || !databasePath ||
+        !strstr(databasePath, "world_db")) {
+        fprintf(stderr,
+                "[TPReconnectTest] Refusing non-world_db LMDB environment.\n");
+        return 0;
+    }
+
+    if (TPT_ReadPointerIvar(environmentObject, "bulkTransaction")) {
+        fprintf(stderr,
+                "[TPReconnectTest] World DB bulk transaction is active; retrying.\n");
+        return 2;
+    }
+
+    char uuid[65];
+    if (!TPT_NormalisePlayerUUID(request->playerUUID, uuid, sizeof(uuid))) {
+        fprintf(stderr, "[TPReconnectTest] Invalid player UUID in request.\n");
+        return 0;
+    }
+
+    char keyBuffer[96];
+    int keyLength = snprintf(keyBuffer, sizeof(keyBuffer), "%s_blockheads", uuid);
+    if (keyLength <= 0 || (size_t)keyLength >= sizeof(keyBuffer)) return 0;
+
+    void *transaction = NULL;
+    int status = txnBegin(environment, NULL, 0, &transaction);
+    if (status != 0 || !transaction) {
+        fprintf(stderr, "[TPReconnectTest] mdb_txn_begin failed: %d (%s).\n",
+                status, dbStrerror(status));
+        return 0;
+    }
+
+    TPT_MDBVal key = {(size_t)keyLength, keyBuffer};
+    TPT_MDBVal value = {0, NULL};
+    status = dbGet(transaction, dbi, &key, &value);
+    if (status != 0 || !value.data || value.size == 0) {
+        fprintf(stderr, "[TPReconnectTest] mdb_get failed: %d (%s).\n",
+                status, dbStrerror(status));
+        txnAbort(transaction);
+        return 0;
+    }
+    if (value.size > 128U * 1024U * 1024U) {
+        fprintf(stderr, "[TPReconnectTest] Blockhead record too large: %zu bytes.\n",
+                value.size);
+        txnAbort(transaction);
+        return 0;
+    }
+
+    const unsigned char *raw = (const unsigned char *)value.data;
+    size_t rawLength = value.size;
+    bool wasGzip = rawLength >= 2 && raw[0] == 0x1f && raw[1] == 0x8b;
+    unsigned char *plistBytes = NULL;
+    size_t plistLength = 0;
+
+    if (wasGzip) {
+        if (!TPT_Gunzip(raw, rawLength, &plistBytes, &plistLength)) {
+            txnAbort(transaction);
+            return 0;
+        }
+    } else {
+        plistBytes = malloc(rawLength);
+        if (!plistBytes) {
+            txnAbort(transaction);
+            return 0;
+        }
+        memcpy(plistBytes, raw, rawLength);
+        plistLength = rawLength;
+    }
+
+    bool binaryPlist = plistLength >= 8 &&
+                       memcmp(plistBytes, "bplist00", 8) == 0;
+    size_t offset = 0;
+    while (offset < plistLength &&
+           (plistBytes[offset] == ' ' || plistBytes[offset] == '\n' ||
+            plistBytes[offset] == '\r' || plistBytes[offset] == '\t'))
+        offset++;
+    bool xmlPlist = plistLength - offset >= 5 &&
+                    memcmp(plistBytes + offset, "<?xml", 5) == 0;
+    if (!binaryPlist && !xmlPlist) {
+        fprintf(stderr,
+                "[TPReconnectTest] Unsupported plist header: %02x %02x %02x %02x.\n",
+                plistLength > 0 ? plistBytes[0] : 0,
+                plistLength > 1 ? plistBytes[1] : 0,
+                plistLength > 2 ? plistBytes[2] : 0,
+                plistLength > 3 ? plistBytes[3] : 0);
+        free(plistBytes);
+        txnAbort(transaction);
+        return 0;
+    }
+
+    unsigned long format = 0;
+    id propertyList = TPT_ParsePropertyList(plistBytes, plistLength, &format);
+    free(plistBytes);
+    if (!propertyList) {
+        txnAbort(transaction);
+        return 0;
+    }
+
+    unsigned long expectedFormat = binaryPlist ? 200UL : 100UL;
+    if (format != expectedFormat) {
+        fprintf(stderr, "[TPReconnectTest] Unexpected plist format %lu.\n", format);
+        txnAbort(transaction);
+        return 0;
+    }
+
+    if (!TPT_UpdateSerializedBlockhead(propertyList, request->blockheadID,
+                                       request->x, request->y)) {
+        txnAbort(transaction);
+        return 0;
+    }
+
+    id serialisedData = TPT_SerializePropertyList(propertyList, format);
+    const void *serialisedBytes = NULL;
+    size_t serialisedLength = 0;
+    if (!TPT_GetFoundationDataBytes(serialisedData, &serialisedBytes,
+                                    &serialisedLength)) {
+        fprintf(stderr, "[TPReconnectTest] Could not obtain serialised plist bytes.\n");
+        txnAbort(transaction);
+        return 0;
+    }
+
+    unsigned char *storedBytes = NULL;
+    size_t storedLength = 0;
+    if (wasGzip) {
+        if (!TPT_Gzip(serialisedBytes, serialisedLength,
+                      &storedBytes, &storedLength)) {
+            txnAbort(transaction);
+            return 0;
+        }
+    } else {
+        storedBytes = malloc(serialisedLength);
+        if (!storedBytes) {
+            txnAbort(transaction);
+            return 0;
+        }
+        memcpy(storedBytes, serialisedBytes, serialisedLength);
+        storedLength = serialisedLength;
+    }
+
+    TPT_MDBVal newValue = {storedLength, storedBytes};
+    status = dbPut(transaction, dbi, &key, &newValue, 0);
+    free(storedBytes);
+    if (status != 0) {
+        fprintf(stderr, "[TPReconnectTest] mdb_put failed: %d (%s).\n",
+                status, dbStrerror(status));
+        txnAbort(transaction);
+        return 0;
+    }
+
+    status = txnCommit(transaction);
+    if (status != 0) {
+        fprintf(stderr, "[TPReconnectTest] mdb_txn_commit failed: %d (%s).\n",
+                status, dbStrerror(status));
+        return 0;
+    }
+
+    fprintf(stderr,
+            "[TPReconnectTest] LMDB committed %s: Blockhead %llu -> (%d,%d), %zu bytes.\n",
+            keyBuffer, (unsigned long long)request->blockheadID,
+            request->x, request->y, storedLength);
+    return 1;
+}
+
+static id TPT_CreateReconnectRequest(const char *playerUUID,
+                                     const char *playerName,
+                                     uint64_t blockheadID,
+                                     int32_t x, int32_t y) {
+    if (!playerUUID || !*playerUUID || !blockheadID) return nil;
+
+    TPT_ReconnectRequest request;
+    memset(&request, 0, sizeof(request));
+    request.magic = TPT_RECONNECT_REQUEST_MAGIC;
+    request.blockheadID = blockheadID;
+    request.x = x;
+    request.y = y;
+    snprintf(request.playerUUID, sizeof(request.playerUUID), "%s", playerUUID);
+    snprintf(request.playerName, sizeof(request.playerName), "%s",
+             playerName && *playerName ? playerName : "Player");
+
+    id data = TPT_CreateFoundationData(&request, sizeof(request), true);
+    if (!data) return nil;
+
+    SEL retainSel = sel_registerName("retain");
+    IMP retainImp = objc_msg_lookup(data, retainSel);
+    if (!retainImp) return nil;
+    ((TPT_ObjectGetterIMP)retainImp)(data, retainSel);
+    return data;
+}
+
+static TPT_ReconnectRequest *TPT_GetReconnectRequest(id object) {
+    if (!object) return NULL;
+
+    SEL bytesSel = sel_registerName("mutableBytes");
+    SEL lengthSel = sel_registerName("length");
+    IMP bytesImp = objc_msg_lookup(object, bytesSel);
+    IMP lengthImp = objc_msg_lookup(object, lengthSel);
+    if (!bytesImp || !lengthImp) return NULL;
+
+    unsigned long length = ((TPT_DataLengthIMP)lengthImp)(object, lengthSel);
+    if (length != sizeof(TPT_ReconnectRequest)) return NULL;
+
+    TPT_ReconnectRequest *request = ((TPT_DataMutableBytesIMP)
+        bytesImp)(object, bytesSel);
+    if (!request || request->magic != TPT_RECONNECT_REQUEST_MAGIC)
+        return NULL;
+    return request;
+}
+
+static void TPT_ReleaseReconnectRequest(id object) {
+    if (!object) return;
+    SEL sel = sel_registerName("release");
+    IMP imp = objc_msg_lookup(object, sel);
+    if (imp) ((TPT_DrainIMP)imp)(object, sel);
+}
+
+static void TPT_CommitTeleportAfterDisconnect(id server, SEL selector,
+                                              id requestObject);
+
+static void TPT_WaitForDisconnect(id server, SEL selector, id requestObject) {
     (void)selector;
     id pool = TPT_CreatePool();
+    TPT_ReconnectRequest *request = TPT_GetReconnectRequest(requestObject);
+    if (!request) {
+        fprintf(stderr, "[TPReconnectTest] Invalid pending reconnect request.\n");
+        TPT_ReleaseReconnectRequest(requestObject);
+        TPT_DrainPool(pool);
+        return;
+    }
 
+    id clientID = TPT_String(request->playerUUID);
     if (TPT_IsConnected(server, clientID)) {
-        fprintf(stderr,
-                "[TPReconnectTest] Player reconnected before post-disconnect teleport; aborting.\n");
+        request->attempts++;
+        if (request->attempts >= 150) {
+            fprintf(stderr,
+                    "[TPReconnectTest] %s still connected after 15 seconds; aborting.\n",
+                    request->playerName);
+            TPT_ReleaseReconnectRequest(requestObject);
+            TPT_DrainPool(pool);
+            return;
+        }
+        if (!TPT_ScheduleSelector(server, "tpt_waitForReconnectDisconnect:",
+                                  (IMP)TPT_WaitForDisconnect,
+                                  requestObject, 0.1)) {
+            fprintf(stderr, "[TPReconnectTest] Disconnect poll reschedule failed.\n");
+            TPT_ReleaseReconnectRequest(requestObject);
+        }
         TPT_DrainPool(pool);
         return;
     }
 
-    id world = TPT_GetWorld(server);
-    id dynamicWorld = TPT_GetDynamicWorld(world);
-    id aliasObject = TPT_PlayerNameForID(server, clientID);
-    const char *playerName = TPT_UTF8(aliasObject);
-
-    SEL loadSel = sel_registerName("loadAnyBlockheadsForDisconnectedClients");
-    Method loadMethod = dynamicWorld
-        ? class_getInstanceMethod(object_getClass(dynamicWorld), loadSel)
-        : NULL;
-    if (loadMethod) {
-        ((TPT_VoidIMP)method_getImplementation(loadMethod))(dynamicWorld, loadSel);
-        fprintf(stderr,
-                "[TPReconnectTest] Refreshed disconnected Blockheads before lookup.\n");
-    }
-
-    id blockhead = TPT_FindBlockheadAfterDisconnect(
-        dynamicWorld, clientID, playerName
-    );
-    if (!blockhead) {
-        fprintf(stderr,
-                "[TPReconnectTest] Could not find %s's Blockhead after disconnect.\n",
-                playerName && *playerName ? playerName : "player");
-        TPT_SendMessage(server,
-            "[TP Test] Disconnected, but could not find the Blockhead to teleport. Check server logs.");
-        TPT_DrainPool(pool);
-        return;
-    }
-
-    uint64_t spawnPosition = 0;
-    if (!TPT_GetSpawnPosition(world, &spawnPosition)) {
-        fprintf(stderr,
-                "[TPReconnectTest] Could not read spawn position after disconnect.\n");
-        TPT_DrainPool(pool);
-        return;
-    }
-
-    TPT_IntPair before = {0, 0};
-    TPT_GetBlockheadPosition(blockhead, &before);
     fprintf(stderr,
-            "[TPReconnectTest] Post-disconnect target=%p active=%d before=(%d,%d).\n",
-            blockhead, TPT_IsActiveBlockhead(blockhead) ? 1 : 0,
-            before.x, before.y);
-
-    if (!TPT_CallNativeTeleport(blockhead, spawnPosition)) {
-        TPT_SendMessage(server,
-            "[TP Test] Disconnected Blockhead rejected the native teleport. Check server logs.");
-        TPT_DrainPool(pool);
-        return;
-    }
-
-    bool saved = TPT_SaveBlockheads(dynamicWorld);
-    TPT_IntPair after = {0, 0};
-    TPT_GetBlockheadPosition(blockhead, &after);
-    fprintf(stderr,
-            "[TPReconnectTest] Post-disconnect teleport result=(%d,%d) save=%d.\n",
-            after.x, after.y, saved ? 1 : 0);
-
-    if (saved) {
-        char message[220];
-        snprintf(message, sizeof(message),
-                 "[TP Test] Disconnected Blockhead for %s saved at spawn (%d, %d). Rejoin now.",
-                 playerName && *playerName ? playerName : "Player",
-                 after.x, after.y);
-        TPT_SendMessage(server, message);
-    } else {
-        TPT_SendMessage(server,
-            "[TP Test] Post-disconnect teleport ran, but DynamicWorld.saveBlockheads failed.");
+            "[TPReconnectTest] Confirmed %s disconnected; waiting 250ms for server cleanup.\n",
+            request->playerName);
+    if (!TPT_ScheduleSelector(server, "tpt_commitReconnectTeleport:",
+                              (IMP)TPT_CommitTeleportAfterDisconnect,
+                              requestObject, 0.25)) {
+        fprintf(stderr, "[TPReconnectTest] Could not schedule LMDB write.\n");
+        TPT_ReleaseReconnectRequest(requestObject);
     }
     TPT_DrainPool(pool);
 }
 
-static void TPT_DisconnectAfterDelay(id server, SEL selector, id clientID) {
+static void TPT_CommitTeleportAfterDisconnect(id server, SEL selector,
+                                              id requestObject) {
     (void)selector;
-    fprintf(stderr,
-            "[TPReconnectTest] Five-second timer fired; disconnecting on the server thread.\n");
-
-    if (!TPT_DisconnectForReconnect(server, clientID)) {
-        TPT_SendMessage(server,
-            "[TP Test] Delayed native disconnect failed; player remains connected.");
-        fprintf(stderr,
-                "[TPReconnectTest] Delayed native disconnect method unavailable.\n");
+    id pool = TPT_CreatePool();
+    TPT_ReconnectRequest *request = TPT_GetReconnectRequest(requestObject);
+    if (!request) {
+        fprintf(stderr, "[TPReconnectTest] Invalid pending request in LMDB callback.\n");
+        TPT_ReleaseReconnectRequest(requestObject);
+        TPT_DrainPool(pool);
         return;
     }
 
-    fprintf(stderr,
-            "[TPReconnectTest] Disconnect requested. Teleport will run after disconnect cleanup.\n");
-    if (!TPT_ScheduleSelector(
-            server, "tpt_applyTeleportAfterDisconnect:",
-            (IMP)TPT_ApplyTeleportAfterDisconnect, clientID, 0.5)) {
+    id clientID = TPT_String(request->playerUUID);
+    if (TPT_IsConnected(server, clientID)) {
         fprintf(stderr,
-                "[TPReconnectTest] Could not schedule post-disconnect teleport.\n");
-        TPT_SendMessage(server,
-            "[TP Test] Disconnected, but could not schedule the post-disconnect teleport.");
+                "[TPReconnectTest] Player reconnected before LMDB write; refusing to race live session.\n");
+        TPT_ReleaseReconnectRequest(requestObject);
+        TPT_DrainPool(pool);
+        return;
     }
+
+    int result = TPT_UpdateBlockheadRecordInLMDB(TPT_GetWorld(server), request);
+    if (result == 2) {
+        request->attempts++;
+        if (request->attempts < 200 &&
+            TPT_ScheduleSelector(server, "tpt_commitReconnectTeleport:",
+                                 (IMP)TPT_CommitTeleportAfterDisconnect,
+                                 requestObject, 0.1)) {
+            TPT_DrainPool(pool);
+            return;
+        }
+        fprintf(stderr,
+                "[TPReconnectTest] Database bulk transaction did not clear; aborting.\n");
+    } else if (result == 1) {
+        fprintf(stderr,
+                "[TPReconnectTest] Teleport saved for %s at (%d,%d). Reconnect now.\n",
+                request->playerName, request->x, request->y);
+        char message[220];
+        snprintf(message, sizeof(message),
+                 "[TP Test] Teleport saved for %s at (%d,%d). Reconnect now.",
+                 request->playerName, request->x, request->y);
+        TPT_SendMessage(server, message);
+    } else {
+        fprintf(stderr,
+                "[TPReconnectTest] LMDB update failed for %s; see diagnostic above.\n",
+                request->playerName);
+    }
+
+    TPT_ReleaseReconnectRequest(requestObject);
+    TPT_DrainPool(pool);
 }
 
 static bool TPT_DisconnectForReconnect(id server, id clientID) {
@@ -747,32 +1514,78 @@ static bool TPT_DisconnectForReconnect(id server, id clientID) {
 
     SEL sel = sel_registerName("delayedDisconnectPlayerDueToKickWithID:");
     Method method = class_getInstanceMethod(object_getClass(server), sel);
-    if (!method) return false;
+    if (!method) {
+        fprintf(stderr,
+                "[TPReconnectTest] Native delayed-disconnect selector unavailable.\n");
+        return false;
+    }
+
+    const char *encoding = method_getTypeEncoding(method);
+    char *returnType = method_copyReturnType(method);
+    char *clientType = method_copyArgumentType(method, 2);
+    bool valid = method_getNumberOfArguments(method) == 3 &&
+                 returnType && returnType[0] == 'v' &&
+                 clientType && clientType[0] == '@';
+    free(returnType);
+    free(clientType);
+    if (!valid) {
+        fprintf(stderr, "[TPReconnectTest] Unexpected native kick signature: %s.\n",
+                encoding ? encoding : "unknown");
+        return false;
+    }
 
     ((TPT_VoidObjectIMP)method_getImplementation(method))(server, sel, clientID);
+    fprintf(stderr, "[TPReconnectTest] Native kick issued immediately for %s.\n",
+            TPT_UTF8(clientID) ? TPT_UTF8(clientID) : "unknown");
     return true;
 }
 
-static bool TPT_QueueReconnect(id server, id clientID,
-                               const char *playerName) {
-    if (!server || !clientID) return false;
+static bool TPT_QueueReconnect(id server, id clientID, const char *playerName,
+                               uint64_t blockheadID, int32_t x, int32_t y) {
+    const char *rawUUID = TPT_UTF8(clientID);
+    if (!server || !clientID || !rawUUID || !blockheadID) return false;
+
+    char uuid[65];
+    if (!TPT_NormalisePlayerUUID(rawUUID, uuid, sizeof(uuid))) {
+        fprintf(stderr, "[TPReconnectTest] Invalid player UUID: %s.\n", rawUUID);
+        return false;
+    }
+
+    id requestObject = TPT_CreateReconnectRequest(uuid, playerName,
+                                                   blockheadID, x, y);
+    if (!requestObject) {
+        fprintf(stderr, "[TPReconnectTest] Could not allocate reconnect state.\n");
+        return false;
+    }
 
     char message[240];
     snprintf(message, sizeof(message),
-             "[TP Test] Disconnecting %s in 5 seconds. Teleport will be applied after disconnect cleanup; rejoin after that.",
-             playerName && *playerName ? playerName : "Player");
+             "[TP Test] Teleporting to spawn (%d,%d). Disconnecting now; reconnect after the save confirmation.",
+             x, y);
     TPT_SendMessage(server, message);
 
-    if (!TPT_ScheduleSelector(
-            server, "tpt_disconnectAfterReconnectDelay:",
-            (IMP)TPT_DisconnectAfterDelay, clientID, 5.0)) {
+    // Queue polling first so a scheduling failure never leaves the player kicked
+    // without a pending database update.
+    if (!TPT_ScheduleSelector(server, "tpt_waitForReconnectDisconnect:",
+                              (IMP)TPT_WaitForDisconnect,
+                              requestObject, 0.1)) {
         fprintf(stderr,
-                "[TPReconnectTest] Could not schedule delayed disconnect on server run loop.\n");
+                "[TPReconnectTest] Could not schedule disconnect polling; player has not been kicked.\n");
+        TPT_ReleaseReconnectRequest(requestObject);
+        return false;
+    }
+
+    if (!TPT_DisconnectForReconnect(server, clientID)) {
+        // The scheduled poll owns cleanup of the retained request if the
+        // native method unexpectedly fails; do not release it twice here.
+        fprintf(stderr, "[TPReconnectTest] Native kick failed after poll scheduling.\n");
         return false;
     }
 
     fprintf(stderr,
-            "[TPReconnectTest] Scheduled disconnect in 5 seconds; teleport will happen afterwards.\n");
+            "[TPReconnectTest] Captured player=%s uuid=%s blockheadID=%llu destination=(%d,%d); immediate kick issued.\n",
+            playerName && *playerName ? playerName : "Player",
+            uuid, (unsigned long long)blockheadID, x, y);
     return true;
 }
 
@@ -815,17 +1628,44 @@ static void TPT_HandleCommand(id self, SEL command, id commandString, id clientI
     const char *playerName = TPT_UTF8(aliasObject);
 
     /*
-     * Reconnect deliberately does not require an active Blockhead here.
-     * The disconnect callback searches disconnected-player collections
-     * after the server has completed its cleanup.
+     * Capture the persistent Blockhead uniqueID while the player is online.
+     * The object may disappear after disconnect; the callback edits its
+     * UUID-keyed world_db record instead.
      */
     if (reconnect) {
-        fprintf(stderr,
-                "[TPReconnectTest] Queueing reconnect test without active-Blockhead prelookup for %s.\n",
-                playerName && *playerName ? playerName : "unknown player");
-        if (!TPT_QueueReconnect(self, clientID, playerName)) {
+        id blockhead = TPT_FindActiveBlockhead(dynamicWorld, clientID);
+        if (!blockhead && aliasObject) {
+            const char *alias = TPT_UTF8(aliasObject);
+            if (alias && *alias)
+                blockhead = TPT_FindBlockheadByName(dynamicWorld, alias);
+        }
+
+        uint64_t blockheadID = 0;
+        if (!blockhead ||
+            !TPT_ReadUInt64Ivar(blockhead, "uniqueID", &blockheadID) ||
+            !blockheadID) {
+            fprintf(stderr,
+                    "[TPReconnectTest] Could not capture active Blockhead uniqueID before disconnect.\n");
             TPT_SendMessage(self,
-                "[TP Test] Could not schedule the disconnect-first test.");
+                "[TP Test] Could not identify your active Blockhead. You have not been disconnected.");
+            TPT_DrainPool(pool);
+            return;
+        }
+
+        uint64_t packedSpawn = 0;
+        if (!TPT_GetSpawnPosition(world, &packedSpawn)) {
+            TPT_SendMessage(self,
+                "[TP Test] World's starting portal position is unavailable. You have not been disconnected.");
+            TPT_DrainPool(pool);
+            return;
+        }
+
+        int32_t spawnX = (int32_t)(uint32_t)(packedSpawn & UINT64_C(0xffffffff));
+        int32_t spawnY = (int32_t)(uint32_t)(packedSpawn >> 32);
+        if (!TPT_QueueReconnect(self, clientID, playerName,
+                                blockheadID, spawnX, spawnY)) {
+            TPT_SendMessage(self,
+                "[TP Test] Could not start the reconnect teleport. Check server logs.");
         }
         TPT_DrainPool(pool);
         return;
