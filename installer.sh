@@ -40,7 +40,7 @@ RANK_MANAGER_URL="$REPO_RAW_URL/rank_manager.sh"
 
 # --- LISTAS ACTUALIZADAS ---
 # change_world_mode.c y change_world_size.c agregados a CRITICAL
-CRITICAL_PATCHES=("name_exploit.c" "super_repair_mode.c" "change_world_mode.c" "change_world_size.c" "anti_crash_nullifier.c" "chat_command_bridge.c" "compact_logging.c")
+CRITICAL_PATCHES=("name_exploit.c" "super_repair_mode.c" "change_world_mode.c" "change_world_size.c" "anti_crash_nullifier.c" "compact_logging.c")
 OPTIONAL_PATCHES=("freight_car_patch.c" "portal_chest_patch.c" "portal_patch.c" "trade_portal_patch.c" "anti_fly_patch.c" "player_limit_patch.c")
 MODS_FILES=(
     "all_items_one_chest.c"
@@ -285,6 +285,10 @@ fi
 # --- COMPILACIÓN Y LIMPIEZA AUTOMÁTICA ---
 # Remove the retired standalone reconnect test module from previous installs.
 rm -f patches/mods/tp_reconnect_test.c patches/mods/tp_reconnect_test.so
+# Retire the old chat bridge: the server already routes player slash commands natively.
+rm -f patches/critical/chat_command_bridge.c patches/critical/chat_command_bridge.so
+rm -f patches/optional/chat_command_bridge.c patches/optional/chat_command_bridge.so
+rm -f patches/mods/chat_command_bridge.c patches/mods/chat_command_bridge.so
 
 print_step "[7/8] Compiling Security Patches and Mods (Organized)..."
 
