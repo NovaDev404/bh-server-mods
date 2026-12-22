@@ -368,7 +368,7 @@ $WORLD_SIZE_VARS
 $PLAYER_LIMIT_VARS
 while true; do
     echo "[\$(date '+%Y-%m-%d %H:%M:%S')] Starting server..."
-    LD_PRELOAD='$PRELOAD_STR' ./blockheads_server171 -o '$world_id' -p $port 2>&1 | tee -a '$log_file'
+    BH_LOG_COLOR=always LD_PRELOAD='$PRELOAD_STR' ./blockheads_server171 -o '$world_id' -p $port 2>&1 | tee >(sed -u 's/\\x1B\\[[0-9;]*m//g' >> '$log_file')
     if [ \${PIPESTATUS[0]} -eq 0 ]; then
         echo "[\$(date '+%Y-%m-%d %H:%M:%S')] Server closed normally"
     else
@@ -408,7 +408,7 @@ EOF
     
     local server_ready=false
     for i in {1..30}; do
-        if grep -q "World load complete\|Server started\|Ready for connections\|using seed:\|save delay:" "$log_file"; then
+        if grep -q "World loaded\\|World load complete\\|Server started\\|Ready for connections\\|World seed:\\|Save interval:" "$log_file"; then
             server_ready=true
             break
         fi
