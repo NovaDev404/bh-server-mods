@@ -704,14 +704,24 @@ static bool TPT_ReadUInt64Ivar(id object, const char *name, uint64_t *value) {
     Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
     if (!ivar) return false;
     const char *encoding = ivar_getTypeEncoding(ivar);
-    if (encoding && encoding[0] != 'Q' && encoding[0] != 'q' &&
-        encoding[0] != 'L' && encoding[0] != 'l') {
-        fprintf(stderr, "[TPReconnectTest] Ivar %s has unexpected encoding %s.\n",
-                name, encoding);
-        return false;
+    const char *storage = (char *)object + ivar_getOffset(ivar);
+
+    if (encoding && (encoding[0] == 'I' || encoding[0] == 'i')) {
+        uint32_t narrowValue = 0;
+        memcpy(&narrowValue, storage, sizeof(narrowValue));
+        *value = (uint64_t)narrowValue;
+        return true;
     }
-    memcpy(value, (char *)object + ivar_getOffset(ivar), sizeof(*value));
-    return true;
+
+    if (encoding && (encoding[0] == 'Q' || encoding[0] == 'q' ||
+                     encoding[0] == 'L' || encoding[0] == 'l')) {
+        memcpy(value, storage, sizeof(*value));
+        return true;
+    }
+
+    fprintf(stderr, "[TPReconnectTest] Ivar %s has unsupported ID encoding %s.\n",
+            name, encoding ? encoding : "unavailable");
+    return false;
 }
 
 static id TPT_CreateFoundationData(const void *bytes, size_t length,
@@ -1606,7 +1616,7 @@ static bool TPT_QueueReconnect(id server, id clientID, const char *playerName,
 
     char message[240];
     snprintf(message, sizeof(message),
-             "[TP Test] Teleporting to spawn (%d,%d). Disconnecting now; reconnect after the save confirmation.",
+             "[TP Test] Teleporting to spawn (%d,%d). Disconnecting now; reconnect in 3 seconds.",
              x, y);
     TPT_SendMessage(server, message);
 
