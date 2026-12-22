@@ -1960,7 +1960,7 @@ static bool TP_QueueTeleport(id server, id world, id target,
     uint64_t blockheadID = 0;
     if (!clientID || !TPR_ReadUInt64Ivar(target, "uniqueID", &blockheadID) ||
         blockheadID == 0) {
-        TP_SendMessage(server,
+        TPR_SendMessage(server,
             "[Teleport] Could not capture the target player's persistent identity. No disconnect was issued.");
         fprintf(stderr,
                 "[Teleportation] Missing clientID or uniqueID for teleport target.\n");
@@ -1970,7 +1970,7 @@ static bool TP_QueueTeleport(id server, id world, id target,
     int32_t x = 0, y = 0;
     TP_UnpackPosition(destination, &x, &y);
     if (!TPR_QueuePersistedTeleport(server, clientID, playerName, blockheadID, x, y)) {
-        TP_SendMessage(server,
+        TPR_SendMessage(server,
             "[Teleport] Could not queue the teleport. No disconnect was issued.");
         return false;
     }
@@ -1986,7 +1986,7 @@ static bool TP_GetSavedCoordinates(const char *playerName, uint64_t *position,
                                    id server) {
     TP_GetSavedCoordsIMP getLast = TP_GetCoordinatesAPI();
     if (!getLast) {
-        TP_SendMessage(server,
+        TPR_SendMessage(server,
             "[Teleport] Install the Coordinates mod to use the 'coords' destination.");
         return false;
     }
@@ -1997,7 +1997,7 @@ static bool TP_GetSavedCoordinates(const char *playerName, uint64_t *position,
         snprintf(message, sizeof(message),
                  "[Teleport] %s has no saved coordinates. Run /coords first.",
                  playerName && *playerName ? playerName : "That player");
-        TP_SendMessage(server, message);
+        TPR_SendMessage(server, message);
         return false;
     }
 
@@ -2007,7 +2007,7 @@ static bool TP_GetSavedCoordinates(const char *playerName, uint64_t *position,
 
 
 static void TP_ShowUsage(id server) {
-    TP_SendMessage(server, "[Teleport] /tp PlayerName | /tp p1 p2 (mod/admin) | /tp spawn | /tp coords | /tp PlayerName coords (mod/admin)");
+    TPR_SendMessage(server, "[Teleport] /tp PlayerName | /tp p1 p2 (mod/admin) | /tp spawn | /tp coords | /tp PlayerName coords (mod/admin)");
 }
 
 static void TP_HandleCommand(id self, SEL command, id commandString, id clientID) {
@@ -2055,9 +2055,9 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
     if (count == 1 && strcasecmp(args[0], "spawn") == 0) {
         uint64_t destination = 0;
         if (!senderBlockhead) {
-            TP_SendMessage(self, "[Teleport] Could not find your active Blockhead.");
+            TPR_SendMessage(self, "[Teleport] Could not find your active Blockhead.");
         } else if (!TP_GetSpawnPosition(world, &destination)) {
-            TP_SendMessage(self, "[Teleport] The world's starting portal position was unavailable.");
+            TPR_SendMessage(self, "[Teleport] The world's starting portal position was unavailable.");
         } else {
             TP_QueueTeleport(self, world, senderBlockhead, destination, senderName);
         }
@@ -2068,7 +2068,7 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
     if (count == 1 && strcasecmp(args[0], "coords") == 0) {
         uint64_t destination = 0;
         if (!senderBlockhead || !senderName || !*senderName) {
-            TP_SendMessage(self, "[Teleport] Could not identify your player.");
+            TPR_SendMessage(self, "[Teleport] Could not identify your player.");
         } else if (TP_GetSavedCoordinates(senderName, &destination, self)) {
             TP_QueueTeleport(self, world, senderBlockhead, destination, senderName);
         }
@@ -2081,11 +2081,11 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
         id destinationPlayer = TP_FindBlockheadByName(dynamicWorld, args[0]);
         uint64_t destination = 0;
         if (!senderBlockhead) {
-            TP_SendMessage(self, "[Teleport] Could not find your active Blockhead.");
+            TPR_SendMessage(self, "[Teleport] Could not find your active Blockhead.");
         } else if (!destinationPlayer) {
-            TP_SendMessage(self, "[Teleport] Player not found or not online.");
+            TPR_SendMessage(self, "[Teleport] Player not found or not online.");
         } else if (!TP_GetBlockheadPosition(destinationPlayer, &destination)) {
-            TP_SendMessage(self, "[Teleport] Could not read that player's position.");
+            TPR_SendMessage(self, "[Teleport] Could not read that player's position.");
         } else {
             TP_QueueTeleport(self, world, senderBlockhead, destination, senderName);
         }
@@ -2095,14 +2095,14 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
 
     /* The two-target and named-coordinates forms both move another player. */
     if (!hasPermission) {
-        TP_SendMessage(self, "[Teleport] Only moderators and admins can teleport another player.");
+        TPR_SendMessage(self, "[Teleport] Only moderators and admins can teleport another player.");
         TP_DrainPool(pool);
         return;
     }
 
     id targetPlayer = TP_FindBlockheadByName(dynamicWorld, args[0]);
     if (!targetPlayer) {
-        TP_SendMessage(self, "[Teleport] Target player not found or not online.");
+        TPR_SendMessage(self, "[Teleport] Target player not found or not online.");
         TP_DrainPool(pool);
         return;
     }
@@ -2111,7 +2111,7 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
     if (strcasecmp(args[1], "coords") == 0) {
         const char *targetName = TP_UTF8(TP_ObjectIvar(targetPlayer, "clientName"));
         if (!targetName || !*targetName) {
-            TP_SendMessage(self, "[Teleport] Could not identify the target player's name.");
+            TPR_SendMessage(self, "[Teleport] Could not identify the target player's name.");
         } else if (TP_GetSavedCoordinates(targetName, &destination, self)) {
             TP_QueueTeleport(self, world, targetPlayer, destination, targetName);
         }
@@ -2121,12 +2121,12 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
 
     id destinationPlayer = TP_FindBlockheadByName(dynamicWorld, args[1]);
     if (!destinationPlayer) {
-        TP_SendMessage(self, "[Teleport] Destination player not found or not online.");
+        TPR_SendMessage(self, "[Teleport] Destination player not found or not online.");
         TP_DrainPool(pool);
         return;
     }
     if (!TP_GetBlockheadPosition(destinationPlayer, &destination)) {
-        TP_SendMessage(self, "[Teleport] Could not read the destination player's position.");
+        TPR_SendMessage(self, "[Teleport] Could not read the destination player's position.");
         TP_DrainPool(pool);
         return;
     }
