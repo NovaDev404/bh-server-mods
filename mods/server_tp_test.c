@@ -46,6 +46,8 @@ typedef id (*STP_AllocInitIMP)(id, SEL);
 typedef void (*STP_DrainIMP)(id, SEL);
 typedef unsigned char (*STP_TeleportIMP)(id, SEL, STP_IntPair);
 typedef void (*STP_SendNetUpdateIMP)(id, SEL, id, unsigned char);
+typedef void (*STP_BoolSetterIMP)(id, SEL, unsigned char);
+typedef void (*STP_PerformAfterDelayIMP)(id, SEL, SEL, id, double);
 
 static STP_CommandIMP STP_RealCommand = NULL;
 static STP_ChatIMP STP_RealChat = NULL;
@@ -278,6 +280,123 @@ static bool STP_SendNetworkUpdate(id dynamicWorld, id blockhead) {
     return true;
 }
 
+
+static bool STP_GetServerControlState(id blockhead, bool *enabled) {
+    if (!blockhead || !enabled) return false;
+
+    SEL sel = sel_registerName("isClientBlockheadBeingControlledByServer");
+    Method method = class_getInstanceMethod(object_getClass(blockhead), sel);
+    if (!method || method_getNumberOfArguments(method) != 2) return false;
+
+    char *returnType = method_copyReturnType(method);
+    bool valid = returnType &&
+        (returnType[0] == 'C' || returnType[0] == 'c' ||
+         returnType[0] == 'B');
+    free(returnType);
+    if (!valid) return false;
+
+    *enabled = ((STP_BoolGetterIMP)method_getImplementation(method))(
+        blockhead, sel
+    ) != 0;
+    return true;
+}
+
+static bool STP_SetServerControlled(id blockhead, bool enabled) {
+    if (!blockhead) return false;
+
+    SEL sel = sel_registerName("setIsClientBlockheadBeingControlledByServer:");
+    Method method = class_getInstanceMethod(object_getClass(blockhead), sel);
+    if (!method || method_getNumberOfArguments(method) != 3) return false;
+
+    char *returnType = method_copyReturnType(method);
+    char *valueType = method_copyArgumentType(method, 2);
+    bool valid = returnType && returnType[0] == 'v' &&
+        valueType &&
+        (valueType[0] == 'C' || valueType[0] == 'c' ||
+         valueType[0] == 'B');
+    free(returnType);
+    free(valueType);
+    if (!valid) return false;
+
+    ((STP_BoolSetterIMP)method_getImplementation(method))(
+        blockhead, sel, enabled ? 1 : 0
+    );
+
+    bool actual = false;
+    return STP_GetServerControlState(blockhead, &actual) &&
+        actual == enabled;
+}
+
+static void STP_RestoreServerControl(id server, SEL selector, id blockhead) {
+    (void)server;
+    (void)selector;
+
+    id pool = STP_CreatePool();
+    bool before = false;
+    if (!STP_GetServerControlState(blockhead, &before)) {
+        fprintf(stderr,
+                "[ServerTPTest] Could not read server-control state in restore callback.\n");
+    } else if (before && STP_SetServerControlled(blockhead, false)) {
+        fprintf(stderr,
+                "[ServerTPTest] Restored client control after temporary server authority.\n");
+    } else if (!before) {
+        fprintf(stderr,
+                "[ServerTPTest] Server-control state was already cleared before restore.\n");
+    } else {
+        fprintf(stderr,
+                "[ServerTPTest] Failed to restore client control; Blockhead remains server-controlled.\n");
+    }
+    STP_DrainPool(pool);
+}
+
+static bool STP_ScheduleServerControlRestore(id server, id blockhead,
+                                               double delay) {
+    if (!server || !blockhead) return false;
+
+    Class cls = object_getClass(server);
+    SEL callbackSel = sel_registerName("stp_restoreServerControl:");
+    Method callbackMethod = class_getInstanceMethod(cls, callbackSel);
+    if (!callbackMethod) {
+        if (!class_addMethod(cls, callbackSel,
+                             (IMP)STP_RestoreServerControl, "v@:@")) {
+            fprintf(stderr,
+                    "[ServerTPTest] Could not register delayed control-restore callback.\n");
+            return false;
+        }
+        callbackMethod = class_getInstanceMethod(cls, callbackSel);
+    }
+
+    SEL performSel = sel_registerName("performSelector:withObject:afterDelay:");
+    Method performMethod = class_getInstanceMethod(cls, performSel);
+    if (!callbackMethod || !performMethod ||
+        method_getNumberOfArguments(performMethod) != 5) {
+        return false;
+    }
+
+    char *returnType = method_copyReturnType(performMethod);
+    char *selectorType = method_copyArgumentType(performMethod, 2);
+    char *objectType = method_copyArgumentType(performMethod, 3);
+    char *delayType = method_copyArgumentType(performMethod, 4);
+    bool valid = returnType && returnType[0] == 'v' &&
+        selectorType && selectorType[0] == ':' &&
+        objectType && objectType[0] == '@' &&
+        delayType && delayType[0] == 'd';
+    free(returnType);
+    free(selectorType);
+    free(objectType);
+    free(delayType);
+    if (!valid) {
+        fprintf(stderr,
+                "[ServerTPTest] Unexpected performSelector:withObject:afterDelay: signature.\n");
+        return false;
+    }
+
+    ((STP_PerformAfterDelayIMP)method_getImplementation(performMethod))(
+        server, performSel, callbackSel, blockhead, delay
+    );
+    return true;
+}
+
 static void STP_SendMessage(id server, const char *message) {
     if (!server || !message || !STP_RealChat) return;
 
@@ -351,7 +470,32 @@ static void STP_HandleTestCommand(id server, id clientID) {
         current.y + 5
     };
 
+    /*
+     * A client-owned Blockhead normally remains under client authority.
+     * The server's per-client netdata serializer checks
+     * isClientBlockheadBeingControlledByServer before treating its position
+     * as server-authoritative. Temporarily enable that mode before moving it.
+     */
+    bool wasServerControlled = false;
+    if (!STP_GetServerControlState(blockhead, &wasServerControlled)) {
+        STP_SendMessage(server,
+            "[ServerTPTest] Server-authority state is unavailable; teleport cancelled.");
+        STP_DrainPool(pool);
+        return;
+    }
+
+    bool temporaryAuthority = !wasServerControlled;
+    if (temporaryAuthority && !STP_SetServerControlled(blockhead, true)) {
+        STP_SendMessage(server,
+            "[ServerTPTest] Could not enable temporary server authority; teleport cancelled.");
+        STP_DrainPool(pool);
+        return;
+    }
+
     if (!STP_CallNativeTeleport(blockhead, destination)) {
+        if (temporaryAuthority) {
+            STP_SetServerControlled(blockhead, false);
+        }
         STP_SendMessage(server,
             "[ServerTPTest] Native teleport failed or rejected the destination.");
         STP_DrainPool(pool);
@@ -359,11 +503,28 @@ static void STP_HandleTestCommand(id server, id clientID) {
     }
 
     bool sent = STP_SendNetworkUpdate(dynamicWorld, blockhead);
-    char message[192];
+    bool restoreScheduled = true;
+    if (temporaryAuthority) {
+        restoreScheduled = STP_ScheduleServerControlRestore(
+            server, blockhead, 2.0
+        );
+        if (!restoreScheduled) {
+            fprintf(stderr,
+                    "[ServerTPTest] Could not schedule authority restore; restoring immediately.\n");
+            STP_SetServerControlled(blockhead, false);
+        }
+    }
+
+    char message[256];
+    const char *authorityStatus = wasServerControlled
+        ? "already server-controlled"
+        : (restoreScheduled
+            ? "temporary server authority for 2 seconds"
+            : "authority restored immediately (timer unavailable)");
     snprintf(message, sizeof(message),
-        "[ServerTPTest] Native teleport moved you from (%d, %d) to (%d, %d). Network update: %s.",
+        "[ServerTPTest] Moved from (%d, %d) to (%d, %d). Network send path: %s; %s.",
         current.x, current.y, destination.x, destination.y,
-        sent ? "requested" : "queued for normal sync");
+        sent ? "invoked" : "normal sync fallback", authorityStatus);
     STP_SendMessage(server, message);
 
     fprintf(stderr,
