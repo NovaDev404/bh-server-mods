@@ -99,9 +99,9 @@ Patches are native C-based runtime modules stored in `patches/` and loaded as `.
 - **`name_exploit`:** Blocks invalid or empty player names and known exploit strings.
 - **Chat Command Bridge:** Dispatches in-game slash commands to the server's existing command-hook chain exactly once, preserving the connected player's ID and preventing the original chat path from executing the same command again.
 
-- **`compact_logging`:** Shortens GNUstep `NSLog` prefixes to `HH:MM:SS.mmm [PID] message`, removes redundant process labels, and retains distinct thread IDs. Set `BH_LOG_FULL_DATE=1` to keep the date.
+- **`compact_logging`:** Formats GNUstep `NSLog` output as `HH:MM:SS.mmm [PID] INFO  message`, removes redundant process labels, and retains distinct thread IDs. Recognised world-load and player-connect messages are rewritten into consistent key/value-style events. Other messages are preserved with heuristic `INFO`, `WARN`, or `ERROR` classification. Set `BH_LOG_FULL_DATE=1` to keep the date.
 
-The compact formatter preserves GNUstep output routing and passes unrecognised log formats through unchanged. It affects `NSLog` output, not direct `printf()` or `fprintf()` calls.
+The formatter preserves GNUstep output routing and passes unrecognised log prefixes through unchanged. It affects `NSLog` output, not direct `printf()` or `fprintf()` calls; patch-specific startup messages therefore retain their existing prefixes.
 
 These critical patches cannot be disabled.
 
