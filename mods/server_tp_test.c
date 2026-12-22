@@ -2,11 +2,12 @@
  * ServerTPTest mod
  *
  * Debug command:
- *   /tp test
+ *   /tp X Y
+ *   /tp Player X Y (moderator/admin)
+ *   /tp test (quick +10,+5 self-test)
  *
- * Moves only the command sender using the server's native
- * Blockhead.teleportToPos: implementation. Destination is 10 tiles right
- * and 5 tiles up from the sender's current position.
+ * Uses Blockhead.teleportToPos: and the server's reliable authoritative
+ * Blockhead-update path. No client tap or portal object is required.
  *
  * This is deliberately independent of mods/teleportation.c. It does not
  * update the world database, disconnect the player, or require reconnecting.
@@ -14,6 +15,7 @@
 
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -631,99 +633,267 @@ static void STP_SendMessage(id server, const char *message) {
     );
 }
 
-static bool STP_IsTestCommand(const char *raw) {
-    if (!raw) return false;
+static bool STP_ParseCoordinate(const char *text, int32_t *coordinate) {
+    if (!text || !*text || !coordinate) return false;
 
-    char buffer[128];
-    size_t length = strnlen(raw, sizeof(buffer));
-    if (length == sizeof(buffer)) return false;
+    errno = 0;
+    char *end = NULL;
+    long long value = strtoll(text, &end, 10);
+    if (errno == ERANGE || end == text || !end || *end != '\0' ||
+        value < INT32_MIN || value > INT32_MAX) {
+        return false;
+    }
+
+    *coordinate = (int32_t)value;
+    return true;
+}
+
+static id STP_FindBlockheadByName(id dynamicWorld, const char *name) {
+    if (!dynamicWorld || !name || !*name) return nil;
+
+    id blockheads = STP_ObjectIvar(dynamicWorld, "netBlockheads");
+    if (!blockheads) return nil;
+
+    SEL countSel = sel_registerName("count");
+    SEL indexSel = sel_registerName("objectAtIndex:");
+    IMP countImp = objc_msg_lookup(blockheads, countSel);
+    IMP indexImp = objc_msg_lookup(blockheads, indexSel);
+    if (!countImp || !indexImp) return nil;
+
+    unsigned long count = ((STP_CountIMP)countImp)(blockheads, countSel);
+    id firstMatch = nil;
+    for (unsigned long i = 0; i < count; i++) {
+        id blockhead = ((STP_ObjectAtIndexIMP)indexImp)(
+            blockheads, indexSel, i
+        );
+        const char *playerName = STP_UTF8(
+            STP_ObjectIvar(blockhead, "clientName")
+        );
+        if (!playerName || strcasecmp(playerName, name) != 0) continue;
+
+        if (!firstMatch) firstMatch = blockhead;
+        if (STP_IsActiveBlockhead(blockhead)) return blockhead;
+    }
+
+    return firstMatch;
+}
+
+static id STP_PlayerNameForID(id server, id clientID) {
+    if (!server || !clientID) return nil;
+
+    SEL sel = sel_registerName("playerNameForPlayerWithIDIncludingOldPlayers:");
+    Method method = class_getInstanceMethod(object_getClass(server), sel);
+    if (!method || method_getNumberOfArguments(method) != 3) return nil;
+
+    return ((STP_ObjectArgIMP)method_getImplementation(method))(
+        server, sel, clientID
+    );
+}
+
+static bool STP_ServerPermission(id server, const char *selectorName, id argument) {
+    if (!server || !selectorName || !argument) return false;
+
+    SEL sel = sel_registerName(selectorName);
+    Method method = class_getInstanceMethod(object_getClass(server), sel);
+    if (!method || method_getNumberOfArguments(method) != 3) return false;
+
+    return ((STP_BoolArgIMP)method_getImplementation(method))(
+        server, sel, argument
+    ) != 0;
+}
+
+static bool STP_IsModeratorOrAdmin(id server, id clientID, id alias) {
+    /* Server-console commands have owner-level authority. */
+    if (!clientID) return true;
+
+    return STP_ServerPermission(server, "playerIsModWithAlias:", alias) ||
+        STP_ServerPermission(server, "playerIsAdminWithAlias:", alias) ||
+        STP_ServerPermission(server, "playerIsCloudWideAdminWithAlias:", alias) ||
+        STP_ServerPermission(server, "playerIsCloudWideInvisibleAdminWithAlias:", alias) ||
+        STP_ServerPermission(server, "playerIsOwnerWithAlias:", alias) ||
+        STP_ServerPermission(server, "playerIsAdminWithID:", clientID);
+}
+
+static void STP_ShowUsage(id server) {
+    STP_SendMessage(server,
+        "[ServerTPTest] Usage: /tp X Y | /tp Player X Y. /tp test still moves you +10,+5.");
+}
+
+static void STP_HandleTeleportCommand(id server, id clientID, const char *raw) {
+    id pool = STP_CreatePool();
+
+    if (clientID && !STP_IsConnected(server, clientID)) {
+        STP_SendMessage(server, "[ServerTPTest] You must be connected to use /tp.");
+        STP_DrainPool(pool);
+        return;
+    }
+
+    char buffer[513];
+    size_t length = raw ? strnlen(raw, sizeof(buffer)) : sizeof(buffer);
+    if (length == 0 || length >= sizeof(buffer)) {
+        STP_ShowUsage(server);
+        STP_DrainPool(pool);
+        return;
+    }
     memcpy(buffer, raw, length + 1);
 
     char *save = NULL;
     char *command = strtok_r(buffer, " \t\r\n", &save);
-    char *subcommand = strtok_r(NULL, " \t\r\n", &save);
-    char *extra = strtok_r(NULL, " \t\r\n", &save);
+    char *args[4] = {0};
+    int count = 0;
+    char *token = NULL;
+    while ((token = strtok_r(NULL, " \t\r\n", &save)) != NULL) {
+        if (count >= 4) {
+            count++;
+            break;
+        }
+        args[count++] = token;
+    }
 
-    return command && subcommand && !extra &&
-        strcasecmp(command, "/tp") == 0 &&
-        strcasecmp(subcommand, "test") == 0;
-}
-
-static void STP_HandleTestCommand(id server, id clientID) {
-    id pool = STP_CreatePool();
-
-    if (!clientID || !STP_IsConnected(server, clientID)) {
-        STP_SendMessage(server,
-            "[ServerTPTest] /tp test must be sent by a connected player in chat.");
+    if (!command || strcasecmp(command, "/tp") != 0 || count > 3) {
+        STP_ShowUsage(server);
         STP_DrainPool(pool);
         return;
     }
 
     id world = STP_GetWorld(server);
     id dynamicWorld = STP_GetDynamicWorld(world);
-    id blockhead = STP_FindActiveBlockhead(dynamicWorld, clientID);
-    if (!blockhead) {
-        STP_SendMessage(server,
-            "[ServerTPTest] Could not find your active Blockhead.");
+    id targetBlockhead = nil;
+    id targetClientID = nil;
+    const char *targetName = NULL;
+    STP_IntPair destination = {0, 0};
+    bool isQuickTest = count == 1 && strcasecmp(args[0], "test") == 0;
+
+    if (count == 2 || isQuickTest) {
+        if (!clientID) {
+            STP_SendMessage(server,
+                "[ServerTPTest] /tp X Y must be issued by a connected player.");
+            STP_DrainPool(pool);
+            return;
+        }
+
+        targetClientID = clientID;
+        targetBlockhead = STP_FindActiveBlockhead(dynamicWorld, targetClientID);
+        if (!targetBlockhead) {
+            STP_SendMessage(server,
+                "[ServerTPTest] Could not find your active Blockhead.");
+            STP_DrainPool(pool);
+            return;
+        }
+
+        if (isQuickTest) {
+            STP_IntPair current = {0, 0};
+            if (!STP_GetPosition(targetBlockhead, &current) ||
+                current.x > INT32_MAX - 10 || current.y > INT32_MAX - 5) {
+                STP_SendMessage(server,
+                    "[ServerTPTest] Could not calculate a valid test destination.");
+                STP_DrainPool(pool);
+                return;
+            }
+            destination.x = current.x + 10;
+            destination.y = current.y + 5;
+        } else if (!STP_ParseCoordinate(args[0], &destination.x) ||
+                   !STP_ParseCoordinate(args[1], &destination.y)) {
+            STP_ShowUsage(server);
+            STP_DrainPool(pool);
+            return;
+        }
+
+        targetName = STP_UTF8(STP_ObjectIvar(targetBlockhead, "clientName"));
+    } else if (count == 3) {
+        if (!STP_ParseCoordinate(args[1], &destination.x) ||
+            !STP_ParseCoordinate(args[2], &destination.y)) {
+            STP_ShowUsage(server);
+            STP_DrainPool(pool);
+            return;
+        }
+
+        targetBlockhead = STP_FindBlockheadByName(dynamicWorld, args[0]);
+        if (!targetBlockhead) {
+            STP_SendMessage(server,
+                "[ServerTPTest] Target player not found or not online.");
+            STP_DrainPool(pool);
+            return;
+        }
+
+        targetClientID = STP_ObjectIvar(targetBlockhead, "clientID");
+        if (!targetClientID || !STP_IsConnected(server, targetClientID)) {
+            STP_SendMessage(server,
+                "[ServerTPTest] Target player is not connected.");
+            STP_DrainPool(pool);
+            return;
+        }
+
+        if (clientID && !STP_StringEquals(clientID, targetClientID)) {
+            id senderAlias = STP_PlayerNameForID(server, clientID);
+            if (!senderAlias) {
+                STP_SendMessage(server,
+                    "[ServerTPTest] Could not verify your moderator/admin permissions.");
+                STP_DrainPool(pool);
+                return;
+            }
+
+            if (!STP_IsModeratorOrAdmin(server, clientID, senderAlias)) {
+                STP_SendMessage(server,
+                    "[ServerTPTest] Only moderators and admins can teleport another player.");
+                STP_DrainPool(pool);
+                return;
+            }
+        }
+
+        targetName = STP_UTF8(STP_ObjectIvar(targetBlockhead, "clientName"));
+    } else {
+        STP_ShowUsage(server);
         STP_DrainPool(pool);
         return;
     }
 
     STP_IntPair current = {0, 0};
-    if (!STP_GetPosition(blockhead, &current)) {
+    if (!STP_GetPosition(targetBlockhead, &current)) {
         STP_SendMessage(server,
-            "[ServerTPTest] Could not read your current Blockhead position.");
+            "[ServerTPTest] Could not read the target Blockhead position.");
         STP_DrainPool(pool);
         return;
     }
-
-    if (current.x > INT32_MAX - 10 || current.y > INT32_MAX - 5) {
-        STP_SendMessage(server,
-            "[ServerTPTest] Destination is outside the supported coordinate range.");
-        STP_DrainPool(pool);
-        return;
-    }
-
-    STP_IntPair destination = {
-        current.x + 10,
-        current.y + 5
-    };
 
     bool wasServerControlled = false;
-    if (!STP_GetServerControlState(blockhead, &wasServerControlled)) {
+    if (!STP_GetServerControlState(targetBlockhead, &wasServerControlled)) {
         STP_SendMessage(server,
             "[ServerTPTest] Cannot read server-authority state; teleport cancelled.");
         STP_DrainPool(pool);
         return;
     }
 
-    if (!wasServerControlled && !STP_SetServerControlled(blockhead, true)) {
+    if (!wasServerControlled && !STP_SetServerControlled(targetBlockhead, true)) {
         STP_SendMessage(server,
             "[ServerTPTest] Cannot enable server authority; teleport cancelled.");
         STP_DrainPool(pool);
         return;
     }
 
-    if (!STP_CallNativeTeleport(blockhead, destination)) {
+    /*
+     * teleportToPos: performs the game's canTeleportToPos: validation itself,
+     * then updates the native Blockhead position and movement state.
+     */
+    if (!STP_CallNativeTeleport(targetBlockhead, destination)) {
         if (!wasServerControlled) {
-            STP_SetServerControlled(blockhead, false);
+            STP_SetServerControlled(targetBlockhead, false);
             STP_SendAuthoritativeBlockheadUpdate(
-                dynamicWorld, blockhead, clientID
+                dynamicWorld, targetBlockhead, targetClientID
             );
         }
         STP_SendMessage(server,
-            "[ServerTPTest] Native teleport failed or rejected the destination.");
+            "[ServerTPTest] Native teleport rejected the destination or failed.");
         STP_DrainPool(pool);
         return;
     }
 
     /*
-     * The active client Blockhead otherwise remains client-authoritative and
-     * can overwrite a server-side position change. Include the temporary
-     * server-control state in the reliable per-client Blockhead update.
+     * Replicate the changed Blockhead to its owning client using the native
+     * per-client payload, reliable update queue, and immediate object flush.
      */
     int sendResult = STP_SendAuthoritativeBlockheadUpdate(
-        dynamicWorld, blockhead, clientID
+        dynamicWorld, targetBlockhead, targetClientID
     );
 
     bool restoreScheduled = true;
@@ -732,16 +902,16 @@ static void STP_HandleTestCommand(id server, id clientID) {
             server,
             "stpRestoreClientControlAfterTeleport:",
             (IMP)STP_RestoreClientControlAfterDelay,
-            blockhead,
+            targetBlockhead,
             2.0
         );
 
         if (!restoreScheduled) {
             fprintf(stderr,
                     "[ServerTPTest] Could not schedule authority restore; restoring immediately.\n");
-            STP_SetServerControlled(blockhead, false);
+            STP_SetServerControlled(targetBlockhead, false);
             STP_SendAuthoritativeBlockheadUpdate(
-                dynamicWorld, blockhead, clientID
+                dynamicWorld, targetBlockhead, targetClientID
             );
         }
     }
@@ -749,20 +919,19 @@ static void STP_HandleTestCommand(id server, id clientID) {
     const char *sendStatus = sendResult > 0
         ? "sent reliably"
         : (sendResult == 0 ? "queued for normal send" : "failed; see server log");
+    const char *name = targetName && *targetName ? targetName : "player";
     char message[256];
     snprintf(message, sizeof(message),
-        "[ServerTPTest] Moved from (%d,%d) to (%d,%d). Update: %s. Client control restore: %s.",
-        current.x, current.y, destination.x, destination.y, sendStatus,
+        "[ServerTPTest] %s moved from (%d,%d) to (%d,%d). Update: %s. Client control restore: %s.",
+        name, current.x, current.y, destination.x, destination.y, sendStatus,
         wasServerControlled ? "not needed" :
             (restoreScheduled ? "scheduled in 2 seconds" : "restored immediately"));
     STP_SendMessage(server, message);
 
     fprintf(stderr,
-        "[ServerTPTest] %s teleported from (%d,%d) to (%d,%d); reliable update %s; previous server-control=%d; restore=%s.\n",
-        STP_UTF8(STP_ObjectIvar(blockhead, "clientName"))
-            ? STP_UTF8(STP_ObjectIvar(blockhead, "clientName")) : "player",
-        current.x, current.y, destination.x, destination.y,
-        sendResult > 0 ? "sent" :
+        "[ServerTPTest] %s teleported from (%d,%d) to (%d,%d); update %s; previous server-control=%d; restore=%s.\n",
+        name, current.x, current.y, destination.x, destination.y,
+        sendResult > 0 ? "sent reliably" :
             (sendResult == 0 ? "queued" : "failed"),
         wasServerControlled ? 1 : 0,
         restoreScheduled ? "scheduled" : "immediate");
@@ -772,14 +941,16 @@ static void STP_HandleTestCommand(id server, id clientID) {
 static void STP_HandleCommand(id self, SEL selector,
                               id commandString, id clientID) {
     const char *raw = STP_UTF8(commandString);
-    if (!STP_IsTestCommand(raw)) {
+    if (!raw || strncasecmp(raw, "/tp", 3) != 0 ||
+        (raw[3] != '\0' && raw[3] != ' ' && raw[3] != '\t' &&
+         raw[3] != '\r' && raw[3] != '\n')) {
         if (STP_RealCommand) {
             STP_RealCommand(self, selector, commandString, clientID);
         }
         return;
     }
 
-    STP_HandleTestCommand(self, clientID);
+    STP_HandleTeleportCommand(self, clientID, raw);
 }
 
 static void *STP_Install(void *unused) {
