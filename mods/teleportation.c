@@ -3,6 +3,8 @@
  *
  * Commands:
  *   /tp PlayerName       Move yourself to PlayerName.
+ *   /tp X Y              Move yourself to tile coordinates X, Y.
+ *   /tp PlayerName X Y   (mod/admin) Move PlayerName to tile coordinates.
  *   /tp p1 p2            (mod/admin) Move p1 to p2.
  *   /tp spawn            Move yourself to the world's starting portal.
  *   /tp coords            Move yourself to your last /coords location.
@@ -25,6 +27,7 @@
 #include <ctype.h>
 #include <unistd.h>
 #include <limits.h>
+#include <errno.h>
 #include <zlib.h>
 #include <pthread.h>
 #include <dlfcn.h>
@@ -147,6 +150,21 @@ static uint64_t TP_PackPosition(int32_t x, int32_t y) {
 static void TP_UnpackPosition(uint64_t packed, int32_t *x, int32_t *y) {
     if (x) *x = (int32_t)(uint32_t)(packed & UINT64_C(0xffffffff));
     if (y) *y = (int32_t)(uint32_t)(packed >> 32);
+}
+
+static bool TP_ParseCoordinate(const char *value, int32_t *coordinate) {
+    if (!value || !*value || !coordinate) return false;
+
+    errno = 0;
+    char *end = NULL;
+    long parsed = strtol(value, &end, 10);
+    if (errno == ERANGE || end == value || !end || *end != 0 ||
+        parsed < INT32_MIN || parsed > INT32_MAX) {
+        return false;
+    }
+
+    *coordinate = (int32_t)parsed;
+    return true;
 }
 
 static id TP_GetWorld(id server) {
@@ -1997,7 +2015,7 @@ static bool TP_GetSavedCoordinates(const char *playerName, uint64_t *position,
 
 
 static void TP_ShowUsage(id server) {
-    TPR_SendMessage(server, "[Teleport] /tp PlayerName | /tp p1 p2 (mod/admin) | /tp spawn | /tp coords | /tp PlayerName coords (mod/admin)");
+    TPR_SendMessage(server, "[Teleport] /tp X Y | /tp Player X Y (mod/admin) | /tp Player | /tp p1 p2 | /tp spawn | /tp coords | /tp Player coords");
 }
 
 static void TP_HandleCommand(id self, SEL command, id commandString, id clientID) {
@@ -2020,7 +2038,7 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
         args[count++] = token;
     }
 
-    if (count < 1 || count > 2) {
+    if (count < 1 || count > 3) {
         TP_ShowUsage(self);
         TP_DrainPool(pool);
         return;
@@ -2041,6 +2059,53 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
     }
 
     bool hasPermission = TP_IsModeratorOrAdmin(self, clientID, senderAlias);
+
+    /* /tp X Y: move the command sender to explicit tile coordinates. */
+    if (count == 2) {
+        int32_t x = 0, y = 0;
+        if (TP_ParseCoordinate(args[0], &x) &&
+            TP_ParseCoordinate(args[1], &y)) {
+            uint64_t destination = TP_PackPosition(x, y);
+            if (!senderBlockhead) {
+                TPR_SendMessage(self, "[Teleport] Could not find your active Blockhead.");
+            } else {
+                TP_QueueTeleport(self, world, senderBlockhead, destination, senderName);
+            }
+            TP_DrainPool(pool);
+            return;
+        }
+    }
+
+    /* /tp PlayerName X Y: move another player to explicit coordinates. */
+    if (count == 3) {
+        int32_t x = 0, y = 0;
+        if (!TP_ParseCoordinate(args[1], &x) ||
+            !TP_ParseCoordinate(args[2], &y)) {
+            TP_ShowUsage(self);
+            TP_DrainPool(pool);
+            return;
+        }
+
+        if (!hasPermission) {
+            TPR_SendMessage(self, "[Teleport] Only moderators and admins can teleport another player.");
+            TP_DrainPool(pool);
+            return;
+        }
+
+        id targetPlayer = TP_FindBlockheadByName(dynamicWorld, args[0]);
+        if (!targetPlayer) {
+            TPR_SendMessage(self, "[Teleport] Target player not found or not online.");
+            TP_DrainPool(pool);
+            return;
+        }
+
+        const char *targetName = TP_UTF8(TP_ObjectIvar(targetPlayer, "clientName"));
+        uint64_t destination = TP_PackPosition(x, y);
+        TP_QueueTeleport(self, world, targetPlayer, destination,
+                         targetName && *targetName ? targetName : args[0]);
+        TP_DrainPool(pool);
+        return;
+    }
 
     if (count == 1 && strcasecmp(args[0], "spawn") == 0) {
         uint64_t destination = 0;
