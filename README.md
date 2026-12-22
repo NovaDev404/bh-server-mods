@@ -120,6 +120,9 @@ These critical patches cannot be disabled.
 | `teleportation` | Adds `/tp X Y`, `/tp PlayerName X Y` (mod/admin), `/tp PlayerName`, `/tp p1 p2` (mod/admin), `/tp spawn`, and `/tp coords`; every teleport is saved to `world_db` after a five-second warning and disconnect, so the player rejoins at the destination. |
 | `server_tp_test` | Standalone debugging mod: `/tp test` uses the server-native teleport method to move the command sender 10 tiles right and 5 tiles up, without disconnecting. Load this instead of `teleportation` while testing. |
 | `freight_car_patch` / `portal_chest_patch` | Fixes or modifies item behaviour to prevent crashes or exploits. |
+| `player_limit_patch` | Raises the server and ENet 32-player caps. Select a maximum of 1–127 players when starting the world; defaults to 127. |
+
+The optional `player_limit_patch` targets the supplied `blockheads_server171` binary. It raises both the server-side 32-player check and ENet peer allocation, then sets the world maximum to your selected value (up to 127). It validates the expected machine-code signatures before changing them; other server builds may use different machine code and are not assumed compatible.
 
 Use `/tp X Y` to teleport yourself to explicit tile coordinates. Moderators and admins can use `/tp PlayerName X Y` to send another player to coordinates. Both forms use the same five-second warning, disconnect, and persistent `world_db` update; the affected player must rejoin to arrive at the destination. The existing `/tp PlayerName`, `/tp p1 p2`, and `/tp spawn` forms remain available. When Coordinates and Teleportation are loaded, `/coords` prints and stores your latest location; `/tp coords` returns you to your own saved location, while `/tp PlayerName coords` (mod/admin) sends that player to theirs.
 
