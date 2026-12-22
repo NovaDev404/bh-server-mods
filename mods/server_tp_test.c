@@ -72,6 +72,9 @@ static STP_WorldRemoteIMP STP_RealDynamicWorldRemoteUpdate = NULL;
 static Method STP_HookedMethods[16];
 static unsigned int STP_HookedMethodCount = 0;
 
+static const char *STP_UTF8(id value);
+static bool STP_GetPosition(id blockhead, STP_IntPair *position);
+
 static void STP_LogObject(const char *label, id object) {
     if (!object) {
         fprintf(stderr, "[ServerTPTest][NET] %s: nil\n", label);
@@ -569,6 +572,10 @@ static int STP_SendAuthoritativeBlockheadUpdate(
     id data = ((STP_UpdateNetDataIMP)method_getImplementation(updateMethod))(
         blockhead, updateSel, clientID
     );
+    fprintf(stderr,
+        "[ServerTPTest][DIAG] updateNetDataForClient returned for blockhead=%p client=%s object=%p\n",
+        blockhead, STP_UTF8(clientID) ? STP_UTF8(clientID) : "(unknown)", data);
+    STP_LogObject("Blockhead.updateNetDataForClient payload", data);
     if (!data) {
         fprintf(stderr,
                 "[ServerTPTest] Blockhead.updateNetDataForClient: returned nil.\n");
