@@ -131,10 +131,10 @@ static bool CCB_DispatchPlayerCommand(id gameController, id messageDictionary) {
      * Passing them to CCB_RealChat as well would make the game's original
      * chat path invoke handleCommand:issueClient: a second time.
      */
-    if (!playerIDText || playerIDText[0] == '\\0' ||
+    if (!playerIDText || playerIDText[0] == '\0' ||
         strnlen(commandText, 513) > 512 ||
         strnlen(playerIDText, 129) > 128) {
-        fprintf(stderr, "[ChatCommandBridge] Rejected malformed slash command.\\n");
+        fprintf(stderr, "[ChatCommandBridge] Rejected malformed slash command.\n");
         CCB_DrainPool(pool);
         return true;
     }
@@ -142,7 +142,7 @@ static bool CCB_DispatchPlayerCommand(id gameController, id messageDictionary) {
     id server = *(id *)((char *)gameController + CCB_BHServerOffset);
     if (!server || !CCB_IsConnectedPlayer(server, playerID)) {
         fprintf(stderr,
-                "[ChatCommandBridge] Ignored command with no connected player: %s\\n",
+                "[ChatCommandBridge] Ignored command with no connected player: %s\n",
                 playerIDText);
         CCB_DrainPool(pool);
         return true;
@@ -155,7 +155,7 @@ static bool CCB_DispatchPlayerCommand(id gameController, id messageDictionary) {
         : NULL;
 
     if (!commandMethod) {
-        fprintf(stderr, "[ChatCommandBridge] BHServer command handler not found\\n");
+        fprintf(stderr, "[ChatCommandBridge] BHServer command handler not found\n");
         CCB_DrainPool(pool);
         return true;
     }
@@ -167,7 +167,7 @@ static bool CCB_DispatchPlayerCommand(id gameController, id messageDictionary) {
      */
     IMP commandImp = method_getImplementation(commandMethod);
     if (commandImp) {
-        fprintf(stderr, "[ChatCommandBridge] Dispatching %s from %s\\n",
+        fprintf(stderr, "[ChatCommandBridge] Dispatching %s from %s\n",
                 commandText, playerIDText);
         ((CCB_CommandIMP)commandImp)(server, commandSel, message, playerID);
     }
