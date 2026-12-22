@@ -12,6 +12,8 @@
  * unknown NSLog messages are preserved with heuristic severity classification.
  *
  * Set BH_LOG_FULL_DATE=1 to retain YYYY-MM-DD in compact output.
+ * Colours: automatic on a terminal; BH_LOG_COLOR=always/never overrides it.
+ * Rewritten log messages always end with exactly one newline.
  * Lines that do not match the expected GNUstep prefix are passed through
  * unchanged. printf()/fprintf() output is intentionally not modified.
  */
@@ -22,6 +24,7 @@
 #include <stdint.h>
 #include <ctype.h>
 #include <limits.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +47,7 @@ typedef id (*Compact_StringWithUTF8IMP)(id, SEL, const char *);
 static Compact_NSLogHandler *Compact_HandlerSlot = NULL;
 static Compact_NSLogHandler Compact_OriginalHandler = NULL;
 static bool Compact_KeepDate = false;
+static bool Compact_ColourEnabled = false;
 
 
 #define COMPACT_WORLD_NAME_MAX 512U
@@ -340,6 +344,33 @@ static bool Compact_NormaliseMessage(const char *input,
 
 
 
+
+static bool Compact_ShouldUseColour(void) {
+    const char *setting = getenv("BH_LOG_COLOR");
+    if (setting) {
+        if (strcmp(setting, "always") == 0 || strcmp(setting, "1") == 0) {
+            return true;
+        }
+        if (strcmp(setting, "never") == 0 || strcmp(setting, "0") == 0) {
+            return false;
+        }
+    }
+
+    if (getenv("NO_COLOR")) return false;
+
+    /* GNUstep NSLog normally writes to stderr. Do not colour redirected logs. */
+    return isatty(STDERR_FILENO) == 1;
+}
+
+static const char *Compact_ColourForLevel(const char *level) {
+    if (!Compact_ColourEnabled || !level) return "";
+    if (strcmp(level, "INFO") == 0) return "\033[36m";       /* cyan */
+    if (strcmp(level, "WARN") == 0) return "\033[1;33m";    /* bold yellow */
+    if (strcmp(level, "ERROR") == 0) return "\033[1;31m";   /* bold red */
+    if (strcmp(level, "DEBUG") == 0) return "\033[90m";     /* grey */
+    return "";
+}
+
 static bool Compact_IsDigits(const char *text, size_t length) {
     if (!text || length == 0) return false;
     for (size_t i = 0; i < length; ++i) {
@@ -427,28 +458,56 @@ static bool Compact_FormatLine(const char *input, char **output) {
         ++messageStart;
     }
 
+    /*
+     * Normalisers intentionally trim fields such as the world ID. Strip any
+     * terminal line ending from the complete message too, then add exactly
+     * one newline after formatting. The GNUstep printf handler writes the
+     * supplied string as-is, so omitting this newline joins consecutive logs.
+     */
+    size_t rawMessageLength = (size_t)((input + inputLength) - messageStart);
+    while (rawMessageLength > 0 &&
+           (messageStart[rawMessageLength - 1U] == '\n' ||
+            messageStart[rawMessageLength - 1U] == '\r')) {
+        --rawMessageLength;
+    }
+
+    char *cleanMessage = malloc(rawMessageLength + 1U);
+    if (!cleanMessage) return false;
+    memcpy(cleanMessage, messageStart, rawMessageLength);
+    cleanMessage[rawMessageLength] = '\0';
+
     char *normalisedMessage = NULL;
     const char *severity = "INFO";
-    if (!Compact_NormaliseMessage(messageStart, &normalisedMessage, &severity) ||
-        !normalisedMessage) {
-        return false;
-    }
+    bool normalised = Compact_NormaliseMessage(
+        cleanMessage, &normalisedMessage, &severity);
+    free(cleanMessage);
+
+    if (!normalised || !normalisedMessage) return false;
 
     const char *prefixStart = Compact_KeepDate ? input : timestampStart;
     size_t timestampLength = (size_t)(timestampEnd - prefixStart);
     size_t identifierOutLength = (size_t)(identifierEnd - identifierStart);
     size_t messageLength = strlen(normalisedMessage);
     size_t severityLength = strlen(severity);
-    const size_t fixedLength = 10U; /* " [" + "] " + five-char level + space */
 
-    if (timestampLength > SIZE_MAX - identifierOutLength - messageLength -
-                          fixedLength - 1U) {
+    const char *colour = Compact_ColourForLevel(severity);
+    const char *reset = *colour ? "\033[0m" : "";
+    size_t colourLength = strlen(colour);
+    size_t resetLength = strlen(reset);
+
+    /* Prefix separators + five-column level + message separator + newline. */
+    const size_t fixedLength = 11U;
+    size_t extraLength = fixedLength + colourLength + resetLength;
+    if (timestampLength > SIZE_MAX - identifierOutLength ||
+        timestampLength + identifierOutLength > SIZE_MAX - messageLength ||
+        timestampLength + identifierOutLength + messageLength >
+            SIZE_MAX - extraLength) {
         free(normalisedMessage);
         return false;
     }
 
     size_t outputLength = timestampLength + identifierOutLength +
-                          messageLength + fixedLength;
+                          messageLength + extraLength;
     char *formatted = malloc(outputLength + 1U);
     if (!formatted) {
         free(normalisedMessage);
@@ -465,13 +524,26 @@ static bool Compact_FormatLine(const char *input, char **output) {
     memcpy(cursor, "] ", 2U);
     cursor += 2U;
 
+    if (colourLength) {
+        memcpy(cursor, colour, colourLength);
+        cursor += colourLength;
+    }
+
     memcpy(cursor, severity, severityLength);
     cursor += severityLength;
     while (severityLength++ < 5U) *cursor++ = ' ';
-    *cursor++ = ' ';
 
-    memcpy(cursor, normalisedMessage, messageLength);
-    cursor += messageLength;
+    if (resetLength) {
+        memcpy(cursor, reset, resetLength);
+        cursor += resetLength;
+    }
+
+    *cursor++ = ' ';
+    if (messageLength) {
+        memcpy(cursor, normalisedMessage, messageLength);
+        cursor += messageLength;
+    }
+    *cursor++ = '\n';
     *cursor = '\0';
 
     free(normalisedMessage);
@@ -576,6 +648,7 @@ static void *Compact_Initialise(void *argument) {
 
     const char *keepDate = getenv("BH_LOG_FULL_DATE");
     Compact_KeepDate = keepDate && strcmp(keepDate, "1") == 0;
+    Compact_ColourEnabled = Compact_ShouldUseColour();
 
     const struct timespec retryDelay = {
         .tv_sec = 0,
