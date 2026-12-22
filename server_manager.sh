@@ -202,9 +202,13 @@ start_server() {
         if [ -d "$PATCHES_DIR/critical" ]; then
             shopt -s nullglob
             for critical_patch in "$PATCHES_DIR/critical/"*.so; do
+                local p_name=$(basename "$critical_patch")
+                if [[ "$p_name" == "chat_command_bridge.so" ]]; then
+                    print_warning "Skipping retired chat_command_bridge.so (native chat dispatch is already active)."
+                    continue
+                fi
                 if [ -z "$PATCH_LIST" ]; then PATCH_LIST="$PWD/$critical_patch"; else PATCH_LIST="$PATCH_LIST:$PWD/$critical_patch"; fi
                 
-                local p_name=$(basename "$critical_patch")
                 print_success "Critical Patch Detected: [$p_name]"
                 
                 # Flag special patches for later configuration
@@ -219,6 +223,10 @@ start_server() {
         for patch_path in "$PATCHES_DIR/optional/"*.so "$PATCHES_DIR/mods/"*.so; do
             [ ! -f "$patch_path" ] && continue
             local optional_name=$(basename "$patch_path")
+            if [[ "$optional_name" == "chat_command_bridge.so" ]]; then
+                print_warning "Skipping retired chat_command_bridge.so."
+                continue
+            fi
             
             echo -n -e "${YELLOW}Enable patch/mod [${optional_name}]? (y/N): ${NC}"
             read answer < /dev/tty
