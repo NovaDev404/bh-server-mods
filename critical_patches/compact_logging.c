@@ -11,7 +11,7 @@
  * Known Blockheads events are rewritten to consistent INFO/WARN/ERROR lines;
  * unknown NSLog messages are preserved with heuristic severity classification.
  *
- * Set BH_LOG_FULL_DATE=1 to retain YYYY-MM-DD in compact output.
+ * Timestamps are always YYYY-MM-DD HH:MM:SS; milliseconds are omitted.
  * Colours: automatic on a terminal; BH_LOG_COLOR=always/never overrides it.
  * Rewritten log messages always end with exactly one newline.
  * Lines that do not match the expected GNUstep prefix are passed through
@@ -46,7 +46,6 @@ typedef id (*Compact_StringWithUTF8IMP)(id, SEL, const char *);
 
 static Compact_NSLogHandler *Compact_HandlerSlot = NULL;
 static Compact_NSLogHandler Compact_OriginalHandler = NULL;
-static bool Compact_KeepDate = false;
 static bool Compact_ColourEnabled = false;
 
 
@@ -484,8 +483,11 @@ static bool Compact_FormatLine(const char *input, char **output) {
 
     if (!normalised || !normalisedMessage) return false;
 
-    const char *prefixStart = Compact_KeepDate ? input : timestampStart;
-    size_t timestampLength = (size_t)(timestampEnd - prefixStart);
+    /*
+     * Keep the full calendar date and whole-second time, but omit GNUstep's
+     * fractional seconds. Input layout is YYYY-MM-DD HH:MM:SS.mmm ...
+     */
+    const size_t timestampLength = 19U;
     size_t identifierOutLength = (size_t)(identifierEnd - identifierStart);
     size_t messageLength = strlen(normalisedMessage);
     size_t severityLength = strlen(severity);
@@ -515,8 +517,11 @@ static bool Compact_FormatLine(const char *input, char **output) {
     }
 
     char *cursor = formatted;
-    memcpy(cursor, prefixStart, timestampLength);
-    cursor += timestampLength;
+    memcpy(cursor, input, 10U);       /* YYYY-MM-DD */
+    cursor += 10U;
+    *cursor++ = ' ';
+    memcpy(cursor, input + 11U, 8U); /* HH:MM:SS */
+    cursor += 8U;
     memcpy(cursor, " [", 2U);
     cursor += 2U;
     memcpy(cursor, identifierStart, identifierOutLength);
@@ -646,8 +651,6 @@ static bool Compact_InstallLoggingHandler(void) {
 static void *Compact_Initialise(void *argument) {
     (void)argument;
 
-    const char *keepDate = getenv("BH_LOG_FULL_DATE");
-    Compact_KeepDate = keepDate && strcmp(keepDate, "1") == 0;
     Compact_ColourEnabled = Compact_ShouldUseColour();
 
     const struct timespec retryDelay = {
@@ -664,9 +667,7 @@ static void *Compact_Initialise(void *argument) {
     }
 
     fprintf(stderr, "[CompactLogging] GNUstep NSLog formatter: %s\n",
-            installed
-                ? (Compact_KeepDate ? "ACTIVE (date retained)" : "ACTIVE")
-                : "UNAVAILABLE");
+            installed ? "ACTIVE" : "UNAVAILABLE");
     return NULL;
 }
 
