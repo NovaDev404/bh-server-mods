@@ -53,6 +53,7 @@ typedef id (*TPT_InitIMP)(id, SEL);
 typedef void (*TPT_DrainIMP)(id, SEL);
 typedef void (*TPT_SetObjectObjectIMP)(id, SEL, id, id);
 typedef void (*TPT_ArrayAddObjectIMP)(id, SEL, id);
+typedef id (*TPT_ArrayAtIndexIMP)(id, SEL, unsigned long);
 typedef const void *(*TPT_DataBytesIMP)(id, SEL);
 typedef void *(*TPT_DataMutableBytesIMP)(id, SEL);
 typedef unsigned long (*TPT_DataLengthIMP)(id, SEL);
