@@ -45,9 +45,10 @@ typedef const char *(*STP_UTF8IMP)(id, SEL);
 typedef id (*STP_AllocInitIMP)(id, SEL);
 typedef void (*STP_DrainIMP)(id, SEL);
 typedef unsigned char (*STP_TeleportIMP)(id, SEL, STP_IntPair);
-typedef void (*STP_SendNetUpdateIMP)(id, SEL, id, unsigned char);
-typedef void (*STP_BoolSetterIMP)(id, SEL, unsigned char);
-typedef void (*STP_PerformAfterDelayIMP)(id, SEL, SEL, id, double);
+typedef id (*STP_UpdateNetDataIMP)(id, SEL, id);
+typedef int (*STP_ObjectTypeIMP)(id, SEL);
+typedef void (*STP_AddObjectUpdateIMP)(id, SEL, id, unsigned char, unsigned char);
+typedef void (*STP_SendAllObjectDataIMP)(id, SEL);
 
 static STP_CommandIMP STP_RealCommand = NULL;
 static STP_ChatIMP STP_RealChat = NULL;
@@ -244,156 +245,201 @@ static bool STP_CallNativeTeleport(id blockhead, STP_IntPair destination) {
     return true;
 }
 
-static bool STP_SendNetworkUpdate(id dynamicWorld, id blockhead) {
-    if (!dynamicWorld || !blockhead) return false;
+static id STP_GetServerClientID(id serverClient) {
+    if (!serverClient) return nil;
 
-    SEL sel = sel_registerName("sendNetDataIfNeededForObject:isCreation:");
-    Method method = class_getInstanceMethod(object_getClass(dynamicWorld), sel);
-    if (!method) {
-        fprintf(stderr,
-                "[ServerTPTest] DynamicWorld network-send method unavailable; relying on the normal dirty-object update cycle.\n");
-        return false;
-    }
+    id clientID = STP_ObjectIvar(serverClient, "clientID");
+    if (clientID) return clientID;
 
-    char *returnType = method_copyReturnType(method);
-    char *objectType = method_copyArgumentType(method, 2);
-    char *creationType = method_copyArgumentType(method, 3);
-    bool valid = method_getNumberOfArguments(method) == 4 &&
-        returnType && returnType[0] == 'v' &&
-        objectType && objectType[0] == '@' &&
-        creationType &&
-        (creationType[0] == 'C' || creationType[0] == 'c' ||
-         creationType[0] == 'B');
-    free(returnType);
-    free(objectType);
-    free(creationType);
-
-    if (!valid) {
-        fprintf(stderr,
-                "[ServerTPTest] Unexpected DynamicWorld network-send signature.\n");
-        return false;
-    }
-
-    ((STP_SendNetUpdateIMP)method_getImplementation(method))(
-        dynamicWorld, sel, blockhead, 0
+    SEL sel = sel_registerName("clientID");
+    Method method = class_getInstanceMethod(object_getClass(serverClient), sel);
+    if (!method || method_getNumberOfArguments(method) != 2) return nil;
+    return ((STP_ObjectGetterIMP)method_getImplementation(method))(
+        serverClient, sel
     );
-    return true;
 }
 
+static id STP_FindServerClient(id dynamicWorld, id clientID) {
+    if (!dynamicWorld || !clientID) return nil;
 
-static bool STP_GetServerControlState(id blockhead, bool *enabled) {
-    if (!blockhead || !enabled) return false;
-
-    SEL sel = sel_registerName("isClientBlockheadBeingControlledByServer");
-    Method method = class_getInstanceMethod(object_getClass(blockhead), sel);
-    if (!method || method_getNumberOfArguments(method) != 2) return false;
-
-    char *returnType = method_copyReturnType(method);
-    bool valid = returnType &&
-        (returnType[0] == 'C' || returnType[0] == 'c' ||
-         returnType[0] == 'B');
-    free(returnType);
-    if (!valid) return false;
-
-    *enabled = ((STP_BoolGetterIMP)method_getImplementation(method))(
-        blockhead, sel
-    ) != 0;
-    return true;
-}
-
-static bool STP_SetServerControlled(id blockhead, bool enabled) {
-    if (!blockhead) return false;
-
-    SEL sel = sel_registerName("setIsClientBlockheadBeingControlledByServer:");
-    Method method = class_getInstanceMethod(object_getClass(blockhead), sel);
-    if (!method || method_getNumberOfArguments(method) != 3) return false;
-
-    char *returnType = method_copyReturnType(method);
-    char *valueType = method_copyArgumentType(method, 2);
-    bool valid = returnType && returnType[0] == 'v' &&
-        valueType &&
-        (valueType[0] == 'C' || valueType[0] == 'c' ||
-         valueType[0] == 'B');
-    free(returnType);
-    free(valueType);
-    if (!valid) return false;
-
-    ((STP_BoolSetterIMP)method_getImplementation(method))(
-        blockhead, sel, enabled ? 1 : 0
-    );
-
-    bool actual = false;
-    return STP_GetServerControlState(blockhead, &actual) &&
-        actual == enabled;
-}
-
-static void STP_RestoreServerControl(id server, SEL selector, id blockhead) {
-    (void)server;
-    (void)selector;
-
-    id pool = STP_CreatePool();
-    bool before = false;
-    if (!STP_GetServerControlState(blockhead, &before)) {
-        fprintf(stderr,
-                "[ServerTPTest] Could not read server-control state in restore callback.\n");
-    } else if (before && STP_SetServerControlled(blockhead, false)) {
-        fprintf(stderr,
-                "[ServerTPTest] Restored client control after temporary server authority.\n");
-    } else if (!before) {
-        fprintf(stderr,
-                "[ServerTPTest] Server-control state was already cleared before restore.\n");
-    } else {
-        fprintf(stderr,
-                "[ServerTPTest] Failed to restore client control; Blockhead remains server-controlled.\n");
+    id clients = STP_ObjectIvar(dynamicWorld, "serverClients");
+    if (!clients) {
+        fprintf(stderr, "[ServerTPTest] DynamicWorld.serverClients is nil.\n");
+        return nil;
     }
-    STP_DrainPool(pool);
-}
 
-static bool STP_ScheduleServerControlRestore(id server, id blockhead,
-                                               double delay) {
-    if (!server || !blockhead) return false;
-
-    Class cls = object_getClass(server);
-    SEL callbackSel = sel_registerName("stp_restoreServerControl:");
-    Method callbackMethod = class_getInstanceMethod(cls, callbackSel);
-    if (!callbackMethod) {
-        if (!class_addMethod(cls, callbackSel,
-                             (IMP)STP_RestoreServerControl, "v@:@")) {
-            fprintf(stderr,
-                    "[ServerTPTest] Could not register delayed control-restore callback.\n");
-            return false;
+    /*
+     * The server keeps its ServerClient objects in DynamicWorld.serverClients.
+     * Some server builds expose this collection as a keyed collection, so
+     * try the player ID lookup first, then fall back to NSArray iteration.
+     */
+    SEL keySel = sel_registerName("objectForKey:");
+    Method keyMethod = class_getInstanceMethod(object_getClass(clients), keySel);
+    if (keyMethod && method_getNumberOfArguments(keyMethod) == 3) {
+        id candidate = ((STP_ObjectArgIMP)method_getImplementation(keyMethod))(
+            clients, keySel, clientID
+        );
+        if (candidate &&
+            STP_StringEquals(STP_GetServerClientID(candidate), clientID)) {
+            return candidate;
         }
-        callbackMethod = class_getInstanceMethod(cls, callbackSel);
     }
 
-    SEL performSel = sel_registerName("performSelector:withObject:afterDelay:");
-    Method performMethod = class_getInstanceMethod(cls, performSel);
-    if (!callbackMethod || !performMethod ||
-        method_getNumberOfArguments(performMethod) != 5) {
-        return false;
+    SEL countSel = sel_registerName("count");
+    SEL indexSel = sel_registerName("objectAtIndex:");
+    Method countMethod = class_getInstanceMethod(object_getClass(clients), countSel);
+    Method indexMethod = class_getInstanceMethod(object_getClass(clients), indexSel);
+    if (countMethod && indexMethod &&
+        method_getNumberOfArguments(countMethod) == 2 &&
+        method_getNumberOfArguments(indexMethod) == 3) {
+        unsigned long count = ((STP_CountIMP)method_getImplementation(countMethod))(
+            clients, countSel
+        );
+        for (unsigned long i = 0; i < count; i++) {
+            id candidate = ((STP_ObjectAtIndexIMP)method_getImplementation(indexMethod))(
+                clients, indexSel, i
+            );
+            if (candidate &&
+                STP_StringEquals(STP_GetServerClientID(candidate), clientID)) {
+                return candidate;
+            }
+        }
     }
 
-    char *returnType = method_copyReturnType(performMethod);
-    char *selectorType = method_copyArgumentType(performMethod, 2);
-    char *objectType = method_copyArgumentType(performMethod, 3);
-    char *delayType = method_copyArgumentType(performMethod, 4);
-    bool valid = returnType && returnType[0] == 'v' &&
-        selectorType && selectorType[0] == ':' &&
-        objectType && objectType[0] == '@' &&
-        delayType && delayType[0] == 'd';
-    free(returnType);
-    free(selectorType);
-    free(objectType);
-    free(delayType);
-    if (!valid) {
+    fprintf(stderr,
+            "[ServerTPTest] No ServerClient matched player ID %s in %s.\n",
+            STP_UTF8(clientID) ? STP_UTF8(clientID) : "(unknown)",
+            class_getName(object_getClass(clients)));
+    return nil;
+}
+
+static bool STP_SendAuthoritativeBlockheadUpdate(
+    id dynamicWorld, id blockhead, id clientID
+) {
+    if (!dynamicWorld || !blockhead || !clientID) return false;
+
+    id serverClient = STP_FindServerClient(dynamicWorld, clientID);
+    if (!serverClient) return false;
+
+    SEL updateSel = sel_registerName("updateNetDataForClient:");
+    Method updateMethod = class_getInstanceMethod(object_getClass(blockhead), updateSel);
+    if (!updateMethod || method_getNumberOfArguments(updateMethod) != 3) {
         fprintf(stderr,
-                "[ServerTPTest] Unexpected performSelector:withObject:afterDelay: signature.\n");
+                "[ServerTPTest] Blockhead.updateNetDataForClient: unavailable.\n");
         return false;
     }
 
-    ((STP_PerformAfterDelayIMP)method_getImplementation(performMethod))(
-        server, performSel, callbackSel, blockhead, delay
+    char *updateReturnType = method_copyReturnType(updateMethod);
+    char *updateClientType = method_copyArgumentType(updateMethod, 2);
+    bool updateValid = updateReturnType && updateReturnType[0] == '@' &&
+        updateClientType && updateClientType[0] == '@';
+    free(updateReturnType);
+    free(updateClientType);
+    if (!updateValid) {
+        fprintf(stderr,
+                "[ServerTPTest] Unexpected updateNetDataForClient: signature.\n");
+        return false;
+    }
+
+    id data = ((STP_UpdateNetDataIMP)method_getImplementation(updateMethod))(
+        blockhead, updateSel, clientID
     );
+    if (!data) {
+        fprintf(stderr,
+                "[ServerTPTest] Blockhead.updateNetDataForClient: returned nil.\n");
+        return false;
+    }
+
+    SEL typeSel = sel_registerName("objectType");
+    Method typeMethod = class_getInstanceMethod(object_getClass(blockhead), typeSel);
+    if (!typeMethod || method_getNumberOfArguments(typeMethod) != 2) {
+        fprintf(stderr, "[ServerTPTest] DynamicObject.objectType unavailable.\n");
+        return false;
+    }
+
+    char *typeReturnType = method_copyReturnType(typeMethod);
+    bool typeValid = typeReturnType &&
+        (typeReturnType[0] == 'c' || typeReturnType[0] == 'C' ||
+         typeReturnType[0] == 'B' || typeReturnType[0] == 's' ||
+         typeReturnType[0] == 'S' || typeReturnType[0] == 'i' ||
+         typeReturnType[0] == 'I');
+    free(typeReturnType);
+    if (!typeValid) {
+        fprintf(stderr,
+                "[ServerTPTest] Unexpected objectType getter return type.\n");
+        return false;
+    }
+
+    int objectType = ((STP_ObjectTypeIMP)method_getImplementation(typeMethod))(
+        blockhead, typeSel
+    );
+    if (objectType < 0 || objectType > UINT8_MAX) {
+        fprintf(stderr, "[ServerTPTest] Invalid Blockhead object type: %d.\n",
+                objectType);
+        return false;
+    }
+
+    SEL queueSel = sel_registerName("addUpdateObjectDataToSend:ofType:reliable:");
+    Method queueMethod = class_getInstanceMethod(object_getClass(serverClient), queueSel);
+    if (!queueMethod || method_getNumberOfArguments(queueMethod) != 5) {
+        fprintf(stderr,
+                "[ServerTPTest] ServerClient update queue method unavailable.\n");
+        return false;
+    }
+
+    char *queueReturnType = method_copyReturnType(queueMethod);
+    char *queueDataType = method_copyArgumentType(queueMethod, 2);
+    char *queueObjectType = method_copyArgumentType(queueMethod, 3);
+    char *queueReliableType = method_copyArgumentType(queueMethod, 4);
+    bool queueValid = queueReturnType && queueReturnType[0] == 'v' &&
+        queueDataType && queueDataType[0] == '@' &&
+        queueObjectType &&
+        (queueObjectType[0] == 'c' || queueObjectType[0] == 'C' ||
+         queueObjectType[0] == 'B' || queueObjectType[0] == 's' ||
+         queueObjectType[0] == 'S' || queueObjectType[0] == 'i' ||
+         queueObjectType[0] == 'I') &&
+        queueReliableType &&
+        (queueReliableType[0] == 'c' || queueReliableType[0] == 'C' ||
+         queueReliableType[0] == 'B');
+    free(queueReturnType);
+    free(queueDataType);
+    free(queueObjectType);
+    free(queueReliableType);
+    if (!queueValid) {
+        fprintf(stderr,
+                "[ServerTPTest] Unexpected ServerClient update queue signature.\n");
+        return false;
+    }
+
+    ((STP_AddObjectUpdateIMP)method_getImplementation(queueMethod))(
+        serverClient, queueSel, data, (unsigned char)objectType, 1
+    );
+
+    SEL sendSel = sel_registerName("sendAllObjectData");
+    Method sendMethod = class_getInstanceMethod(object_getClass(serverClient), sendSel);
+    if (!sendMethod || method_getNumberOfArguments(sendMethod) != 2) {
+        fprintf(stderr,
+                "[ServerTPTest] ServerClient.sendAllObjectData unavailable; update queued for normal flush.\n");
+        return true;
+    }
+
+    char *sendReturnType = method_copyReturnType(sendMethod);
+    bool sendValid = sendReturnType && sendReturnType[0] == 'v';
+    free(sendReturnType);
+    if (!sendValid) {
+        fprintf(stderr,
+                "[ServerTPTest] Unexpected ServerClient.sendAllObjectData signature.\n");
+        return false;
+    }
+
+    ((STP_SendAllObjectDataIMP)method_getImplementation(sendMethod))(
+        serverClient, sendSel
+    );
+
+    fprintf(stderr,
+            "[ServerTPTest] Queued reliable Blockhead update for client %s (objectType=%d) and flushed ServerClient.sendAllObjectData.\n",
+            STP_UTF8(clientID) ? STP_UTF8(clientID) : "(unknown)",
+            objectType);
     return true;
 }
 
@@ -470,61 +516,28 @@ static void STP_HandleTestCommand(id server, id clientID) {
         current.y + 5
     };
 
-    /*
-     * A client-owned Blockhead normally remains under client authority.
-     * The server's per-client netdata serializer checks
-     * isClientBlockheadBeingControlledByServer before treating its position
-     * as server-authoritative. Temporarily enable that mode before moving it.
-     */
-    bool wasServerControlled = false;
-    if (!STP_GetServerControlState(blockhead, &wasServerControlled)) {
-        STP_SendMessage(server,
-            "[ServerTPTest] Server-authority state is unavailable; teleport cancelled.");
-        STP_DrainPool(pool);
-        return;
-    }
-
-    bool temporaryAuthority = !wasServerControlled;
-    if (temporaryAuthority && !STP_SetServerControlled(blockhead, true)) {
-        STP_SendMessage(server,
-            "[ServerTPTest] Could not enable temporary server authority; teleport cancelled.");
-        STP_DrainPool(pool);
-        return;
-    }
-
     if (!STP_CallNativeTeleport(blockhead, destination)) {
-        if (temporaryAuthority) {
-            STP_SetServerControlled(blockhead, false);
-        }
         STP_SendMessage(server,
             "[ServerTPTest] Native teleport failed or rejected the destination.");
         STP_DrainPool(pool);
         return;
     }
 
-    bool sent = STP_SendNetworkUpdate(dynamicWorld, blockhead);
-    bool restoreScheduled = true;
-    if (temporaryAuthority) {
-        restoreScheduled = STP_ScheduleServerControlRestore(
-            server, blockhead, 2.0
-        );
-        if (!restoreScheduled) {
-            fprintf(stderr,
-                    "[ServerTPTest] Could not schedule authority restore; restoring immediately.\n");
-            STP_SetServerControlled(blockhead, false);
-        }
-    }
+    /*
+     * Build the same per-client Blockhead netdata used by the normal server
+     * protocol, queue it on this player's ServerClient, and flush that
+     * connection's queued object data. The generic DynamicWorld
+     * sendNetDataIfNeeded method is a client-to-server path, not this route.
+     */
+    bool sent = STP_SendAuthoritativeBlockheadUpdate(
+        dynamicWorld, blockhead, clientID
+    );
 
-    char message[256];
-    const char *authorityStatus = wasServerControlled
-        ? "already server-controlled"
-        : (restoreScheduled
-            ? "temporary server authority for 2 seconds"
-            : "authority restored immediately (timer unavailable)");
+    char message[224];
     snprintf(message, sizeof(message),
-        "[ServerTPTest] Moved from (%d, %d) to (%d, %d). Network send path: %s; %s.",
+        "[ServerTPTest] Server position moved from (%d, %d) to (%d, %d). Client update: %s.",
         current.x, current.y, destination.x, destination.y,
-        sent ? "invoked" : "normal sync fallback", authorityStatus);
+        sent ? "queued and sent reliably" : "failed; see server log");
     STP_SendMessage(server, message);
 
     fprintf(stderr,
