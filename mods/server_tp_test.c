@@ -49,6 +49,9 @@ typedef id (*STP_UpdateNetDataIMP)(id, SEL, id);
 typedef int (*STP_ObjectTypeIMP)(id, SEL);
 typedef void (*STP_AddObjectUpdateIMP)(id, SEL, id, unsigned char, unsigned char);
 typedef void (*STP_SendAllObjectDataIMP)(id, SEL);
+typedef void (*STP_BoolSetterIMP)(id, SEL, unsigned char);
+typedef unsigned char (*STP_BoolGetterIMP)(id, SEL);
+typedef void (*STP_PerformAfterDelayIMP)(id, SEL, SEL, id, double);
 
 static STP_CommandIMP STP_RealCommand = NULL;
 static STP_ChatIMP STP_RealChat = NULL;
@@ -473,6 +476,147 @@ static int STP_SendAuthoritativeBlockheadUpdate(
     return 1;
 }
 
+static bool STP_GetServerControlState(id blockhead, bool *enabled) {
+    if (!blockhead || !enabled) return false;
+
+    SEL sel = sel_registerName("isClientBlockheadBeingControlledByServer");
+    Method method = class_getInstanceMethod(object_getClass(blockhead), sel);
+    if (!method || method_getNumberOfArguments(method) != 2) return false;
+
+    char *returnType = method_copyReturnType(method);
+    bool valid = returnType &&
+        (returnType[0] == 'C' || returnType[0] == 'c' ||
+         returnType[0] == 'B');
+    free(returnType);
+    if (!valid) return false;
+
+    *enabled = ((STP_BoolGetterIMP)method_getImplementation(method))(
+        blockhead, sel
+    ) != 0;
+    return true;
+}
+
+static bool STP_SetServerControlled(id blockhead, bool enabled) {
+    if (!blockhead) return false;
+
+    SEL sel = sel_registerName("setIsClientBlockheadBeingControlledByServer:");
+    Method method = class_getInstanceMethod(object_getClass(blockhead), sel);
+    if (!method || method_getNumberOfArguments(method) != 3) {
+        fprintf(stderr,
+                "[ServerTPTest] Server-control setter unavailable on %s.\n",
+                class_getName(object_getClass(blockhead)));
+        return false;
+    }
+
+    char *returnType = method_copyReturnType(method);
+    char *valueType = method_copyArgumentType(method, 2);
+    bool valid = returnType && returnType[0] == 'v' &&
+        valueType &&
+        (valueType[0] == 'C' || valueType[0] == 'c' || valueType[0] == 'B');
+    free(returnType);
+    free(valueType);
+    if (!valid) {
+        fprintf(stderr,
+                "[ServerTPTest] Unexpected server-control setter signature.\n");
+        return false;
+    }
+
+    ((STP_BoolSetterIMP)method_getImplementation(method))(
+        blockhead, sel, enabled ? 1 : 0
+    );
+
+    bool actual = false;
+    if (!STP_GetServerControlState(blockhead, &actual) || actual != enabled) {
+        fprintf(stderr,
+                "[ServerTPTest] Server-control readback failed: expected=%d actual=%d.\n",
+                enabled ? 1 : 0, actual ? 1 : 0);
+        return false;
+    }
+
+    fprintf(stderr, "[ServerTPTest] Server authority is now %s.\n",
+            enabled ? "ENABLED" : "DISABLED");
+    return true;
+}
+
+static void STP_RestoreClientControlAfterDelay(
+    id server, SEL selector, id blockhead
+) {
+    (void)selector;
+    id pool = STP_CreatePool();
+
+    if (!blockhead) {
+        fprintf(stderr, "[ServerTPTest] Delayed authority restore had no Blockhead.\n");
+        STP_DrainPool(pool);
+        return;
+    }
+
+    id clientID = STP_ObjectIvar(blockhead, "clientID");
+    if (!STP_SetServerControlled(blockhead, false)) {
+        fprintf(stderr,
+                "[ServerTPTest] Failed to restore client control after teleport.\n");
+        STP_DrainPool(pool);
+        return;
+    }
+
+    id world = STP_GetWorld(server);
+    id dynamicWorld = STP_GetDynamicWorld(world);
+    int result = STP_SendAuthoritativeBlockheadUpdate(
+        dynamicWorld, blockhead, clientID
+    );
+    fprintf(stderr,
+            "[ServerTPTest] Sent post-teleport control-release update: %s.\n",
+            result > 0 ? "reliably flushed" :
+                (result == 0 ? "queued for normal flush" : "FAILED"));
+    STP_DrainPool(pool);
+}
+
+static bool STP_ScheduleSelector(
+    id server, const char *selectorName, IMP callback, id object, double delay
+) {
+    if (!server || !selectorName || !callback) return false;
+
+    Class cls = object_getClass(server);
+    SEL callbackSel = sel_registerName(selectorName);
+    Method callbackMethod = class_getInstanceMethod(cls, callbackSel);
+    if (!callbackMethod) {
+        if (!class_addMethod(cls, callbackSel, callback, "v@:@")) {
+            fprintf(stderr,
+                    "[ServerTPTest] Could not register delayed callback %s.\n",
+                    selectorName);
+            return false;
+        }
+        callbackMethod = class_getInstanceMethod(cls, callbackSel);
+    }
+
+    SEL performSel = sel_registerName("performSelector:withObject:afterDelay:");
+    Method performMethod = class_getInstanceMethod(cls, performSel);
+    if (!callbackMethod || !performMethod) return false;
+
+    char *returnType = method_copyReturnType(performMethod);
+    char *selectorType = method_copyArgumentType(performMethod, 2);
+    char *objectType = method_copyArgumentType(performMethod, 3);
+    char *delayType = method_copyArgumentType(performMethod, 4);
+    bool valid = method_getNumberOfArguments(performMethod) == 5 &&
+        returnType && returnType[0] == 'v' &&
+        selectorType && selectorType[0] == ':' &&
+        objectType && objectType[0] == '@' &&
+        delayType && delayType[0] == 'd';
+    free(returnType);
+    free(selectorType);
+    free(objectType);
+    free(delayType);
+    if (!valid) {
+        fprintf(stderr,
+                "[ServerTPTest] Invalid performSelector:withObject:afterDelay: signature.\n");
+        return false;
+    }
+
+    ((STP_PerformAfterDelayIMP)method_getImplementation(performMethod))(
+        server, performSel, callbackSel, object, delay
+    );
+    return true;
+}
+
 static void STP_SendMessage(id server, const char *message) {
     if (!server || !message || !STP_RealChat) return;
 
@@ -546,7 +690,23 @@ static void STP_HandleTestCommand(id server, id clientID) {
         current.y + 5
     };
 
+    bool wasServerControlled = false;
+    if (!STP_GetServerControlState(blockhead, &wasServerControlled)) {
+        STP_SendMessage(server,
+            "[ServerTPTest] Cannot read server-authority state; teleport cancelled.");
+        STP_DrainPool(pool);
+        return;
+    }
+
+    if (!wasServerControlled && !STP_SetServerControlled(blockhead, true)) {
+        STP_SendMessage(server,
+            "[ServerTPTest] Cannot enable server authority; teleport cancelled.");
+        STP_DrainPool(pool);
+        return;
+    }
+
     if (!STP_CallNativeTeleport(blockhead, destination)) {
+        if (!wasServerControlled) STP_SetServerControlled(blockhead, false);
         STP_SendMessage(server,
             "[ServerTPTest] Native teleport failed or rejected the destination.");
         STP_DrainPool(pool);
@@ -554,31 +714,54 @@ static void STP_HandleTestCommand(id server, id clientID) {
     }
 
     /*
-     * Build the same per-client Blockhead netdata used by the normal server
-     * protocol, queue it on this player's ServerClient, and flush that
-     * connection's queued object data. The generic DynamicWorld
-     * sendNetDataIfNeeded method is a client-to-server path, not this route.
+     * The active client Blockhead otherwise remains client-authoritative and
+     * can overwrite a server-side position change. Include the temporary
+     * server-control state in the reliable per-client Blockhead update.
      */
     int sendResult = STP_SendAuthoritativeBlockheadUpdate(
         dynamicWorld, blockhead, clientID
     );
 
+    bool restoreScheduled = true;
+    if (!wasServerControlled) {
+        restoreScheduled = STP_ScheduleSelector(
+            server,
+            "stpRestoreClientControlAfterTeleport:",
+            (IMP)STP_RestoreClientControlAfterDelay,
+            blockhead,
+            2.0
+        );
+
+        if (!restoreScheduled) {
+            fprintf(stderr,
+                    "[ServerTPTest] Could not schedule authority restore; restoring immediately.\n");
+            STP_SetServerControlled(blockhead, false);
+            STP_SendAuthoritativeBlockheadUpdate(
+                dynamicWorld, blockhead, clientID
+            );
+        }
+    }
+
     const char *sendStatus = sendResult > 0
         ? "sent reliably"
         : (sendResult == 0 ? "queued for normal send" : "failed; see server log");
-    char message[224];
+    char message[256];
     snprintf(message, sizeof(message),
-        "[ServerTPTest] Server position moved from (%d, %d) to (%d, %d). Client update: %s.",
-        current.x, current.y, destination.x, destination.y, sendStatus);
+        "[ServerTPTest] Moved from (%d,%d) to (%d,%d). Update: %s. Client control restore: %s.",
+        current.x, current.y, destination.x, destination.y, sendStatus,
+        wasServerControlled ? "not needed" :
+            (restoreScheduled ? "scheduled in 2 seconds" : "restored immediately"));
     STP_SendMessage(server, message);
 
     fprintf(stderr,
-        "[ServerTPTest] %s teleported from (%d,%d) to (%d,%d); network update %s.\n",
+        "[ServerTPTest] %s teleported from (%d,%d) to (%d,%d); reliable update %s; previous server-control=%d; restore=%s.\n",
         STP_UTF8(STP_ObjectIvar(blockhead, "clientName"))
             ? STP_UTF8(STP_ObjectIvar(blockhead, "clientName")) : "player",
         current.x, current.y, destination.x, destination.y,
-        sendResult > 0 ? "sent reliably" :
-            (sendResult == 0 ? "queued for normal send" : "failed"));
+        sendResult > 0 ? "sent" :
+            (sendResult == 0 ? "queued" : "failed"),
+        wasServerControlled ? 1 : 0,
+        restoreScheduled ? "scheduled" : "immediate");
     STP_DrainPool(pool);
 }
 
