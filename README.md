@@ -55,7 +55,7 @@ The installer automatically:
   └── mods/
   ```
 
-Critical patches are always loaded. The Chat Command Bridge forwards in-game slash commands to the existing server command-hook chain while preserving the connected player's ID. Optional mods can be selected individually at startup.
+Critical patches are always loaded. The Chat Command Bridge dispatches in-game slash commands exactly once through the existing server command-hook chain, preserving the connected player's ID and preventing duplicate execution by the original chat path. Optional mods can be selected individually at startup.
 
 ## Create and start a world
 
