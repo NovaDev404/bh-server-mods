@@ -1417,7 +1417,7 @@ static void TPT_ReleaseReconnectRequest(id object) {
     if (!object) return;
     SEL sel = sel_registerName("release");
     IMP imp = objc_msg_lookup(object, sel);
-    if (imp) ((TPT_DrainIMP)imp)(object, sel);
+    if (imp) ((TPT_ObjectGetterIMP)imp)(object, sel);
 }
 
 /* -1 means the connection state cannot be checked; 0 disconnected; 1 connected. */
