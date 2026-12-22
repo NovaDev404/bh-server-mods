@@ -54,12 +54,11 @@ MODS_FILES=(
     "world_edit.c"
     "coordinates.c"
     "teleportation.c"
-    "tp_reconnect_test.c"
 )
 
 declare -a PACKAGES_DEBIAN=(
     'git' 'cmake' 'ninja-build' 'clang' 'patchelf' 'libgnustep-base-dev' 'libobjc4'
-    'libgnutls28-dev' 'libgcrypt20-dev' 'libxml2' 'libffi-dev' 'libnsl-dev' 'zlib1g'
+    'libgnutls28-dev' 'libgcrypt20-dev' 'libxml2' 'libffi-dev' 'libnsl-dev' 'zlib1g-dev'
     'libicu-dev' 'libstdc++6' 'libgcc-s1' 'wget' 'curl' 'tar' 'grep' 'screen' 'lsof'
     'inotify-tools' 'bc' 'build-essential' 'gobjc' 'libobjc-12-dev' 'libdispatch-dev'
 )
@@ -192,7 +191,7 @@ if ! install_packages; then
         print_error "Failed to update package list"
         exit 1
     fi
-    if ! apt-get install -y libgnustep-base1.28 libdispatch-dev patchelf wget curl tar screen lsof inotify-tools bc build-essential gobjc libobjc-12-dev clang >/dev/null 2>&1; then
+    if ! apt-get install -y libgnustep-base1.28 libdispatch-dev patchelf wget curl tar screen lsof inotify-tools bc build-essential gobjc libobjc-12-dev clang zlib1g-dev >/dev/null 2>&1; then
         print_error "Failed to install essential packages"
         exit 1
     fi
@@ -283,6 +282,9 @@ EOF
 fi
 
 # --- COMPILACIÓN Y LIMPIEZA AUTOMÁTICA ---
+# Remove the retired standalone reconnect test module from previous installs.
+rm -f patches/mods/tp_reconnect_test.c patches/mods/tp_reconnect_test.so
+
 print_step "[7/8] Compiling Security Patches and Mods (Organized)..."
 
 INC_FLAGS="-I/usr/include/GNUstep -I$PWD"
@@ -304,7 +306,7 @@ if [ -d "patches" ]; then
             
             print_progress "Compiling: $src_file -> $so_file..."
             
-            if clang -shared -fPIC -o "$so_file" "$src_file" -lobjc -ldl -lpthread $INC_FLAGS -w; then
+            if clang -shared -fPIC -o "$so_file" "$src_file" -lobjc -ldl -lpthread -lz $INC_FLAGS -w; then
                 print_success "Compiled: $so_file"
                 rm -f "$src_file"
                 print_status "Deleted source: $src_file"

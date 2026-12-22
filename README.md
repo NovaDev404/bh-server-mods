@@ -113,13 +113,10 @@ These critical patches cannot be disabled.
 | `place_banned_blocks` | Allows admins to place normally restricted blocks. |
 | `spawn_any_tree` | Adds custom tree-generation utilities. |
 | `coordinates` | Adds `/coords` to print and save your current tile coordinates. |
-| `teleportation` | Adds `/tp PlayerName`, `/tp p1 p2` (mod/admin), and `/tp spawn`; coordinate destinations are enabled when Coordinates is loaded. |
-| `tp_reconnect_test` | Optional test mod: `/tp noReconnect` calls the native teleport method while staying connected; `/tp reconnect` tests the same destination with a disconnect/rejoin. |
+| `teleportation` | Adds `/tp PlayerName`, `/tp p1 p2` (mod/admin), `/tp spawn`, and `/tp coords`; every teleport is saved to `world_db` after a five-second warning and disconnect, so the player rejoins at the destination. |
 | `freight_car_patch` / `portal_chest_patch` | Fixes or modifies item behaviour to prevent crashes or exploits. |
 
-When both new mods are loaded, `/coords` prints and stores your latest location. `/tp coords` returns you to your own saved location, while `/tp PlayerName coords` (mod/admin) sends that player to theirs. Teleports announce a five-second delay, disconnect the affected player, update their saved position, and require them to rejoin.
-
-For testing native in-session teleport behaviour, optionally enable `tp_reconnect_test` at server startup. Use `/tp noReconnect` to call `Blockhead.teleportToPos:` without disconnecting, then `/tp reconnect` to compare it with the disconnect/rejoin flow. This test mod is separate from the main Coordinates and Teleportation mods.
+When Coordinates and Teleportation are loaded, `/coords` prints and stores your latest location. `/tp coords` returns you to your own saved location, while `/tp PlayerName coords` (mod/admin) sends that player to theirs. All teleport destinations are written to the persistent `world_db` player record after the five-second warning, disconnect, and server cleanup. The affected player must rejoin to appear at the destination.
 
 ## Server management
 
