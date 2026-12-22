@@ -923,21 +923,6 @@ static bool TPR_ScheduleSelector(id server, const char *selectorName,
     return true;
 }
 
-static bool TPR_ReadUInt32Ivar(id object, const char *name, uint32_t *value) {
-    if (!object || !name || !value) return false;
-    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
-    if (!ivar) return false;
-    const char *encoding = ivar_getTypeEncoding(ivar);
-    if (encoding && encoding[0] != 'I' && encoding[0] != 'i' &&
-        encoding[0] != 'L' && encoding[0] != 'l') {
-        fprintf(stderr, "[Teleportation] Ivar %s has unexpected encoding %s.\n",
-                name, encoding);
-        return false;
-    }
-    memcpy(value, (char *)object + ivar_getOffset(ivar), sizeof(*value));
-    return true;
-}
-
 static bool TPR_ReadUInt64Ivar(id object, const char *name, uint64_t *value) {
     if (!object || !name || !value) return false;
     Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
@@ -1872,7 +1857,7 @@ static bool TPR_DisconnectForReconnect(id server, id clientID) {
 }
 
 
-/* Five-second warning, followed by disconnect and post-cleanup LMDB commit. */
+/* Five-second warning, followed by disconnect and a native database update. */
 static void TPR_BeginDelayedDisconnect(id server, SEL selector, id requestObject) {
     (void)selector;
     id pool = TPR_CreatePool();
@@ -1914,7 +1899,7 @@ static void TPR_BeginDelayedDisconnect(id server, SEL selector, id requestObject
 
     request->kickIssued = 1;
     fprintf(stderr,
-            "[Teleportation] Disconnect issued for %s; waiting for cleanup before LMDB update.\n",
+            "[Teleportation] Disconnect issued for %s; waiting for cleanup before native database update.\n",
             request->playerName);
     TPR_DrainPool(pool);
 }
