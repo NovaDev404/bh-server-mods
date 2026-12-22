@@ -951,7 +951,7 @@ static void STP_HandleTestCommand(id server, id clientID) {
     }
 
     const char *sendStatus = sendResult > 0
-        ? "sent reliably"
+        ? "queued; flush returned (network send traced separately)"
         : (sendResult == 0 ? "queued for normal send" : "failed; see server log");
     char message[256];
     snprintf(message, sizeof(message),
@@ -962,7 +962,7 @@ static void STP_HandleTestCommand(id server, id clientID) {
     STP_SendMessage(server, message);
 
     fprintf(stderr,
-        "[ServerTPTest] %s teleported from (%d,%d) to (%d,%d); reliable update %s; previous server-control=%d; restore=%s.\n",
+        "[ServerTPTest] %s server position changed (%d,%d)->(%d,%d); update status=%s; previous server-control=%d; restore=%s.\n",
         STP_UTF8(STP_ObjectIvar(blockhead, "clientName"))
             ? STP_UTF8(STP_ObjectIvar(blockhead, "clientName")) : "player",
         current.x, current.y, destination.x, destination.y,
