@@ -110,8 +110,8 @@ static bool CCB_IsConnectedPlayer(id server, id playerID) {
     return ((CCB_ContainsIMP)containsImp)(connectedIDs, containsSel, playerID) != 0;
 }
 
-static void CCB_DispatchPlayerCommand(id gameController, id messageDictionary) {
-    if (!gameController || !messageDictionary || CCB_BHServerOffset < 0) return;
+static bool CCB_DispatchPlayerCommand(id gameController, id messageDictionary) {
+    if (!gameController || !messageDictionary || CCB_BHServerOffset < 0) return false;
 
     id pool = CCB_CreatePool();
 
@@ -120,22 +120,32 @@ static void CCB_DispatchPlayerCommand(id gameController, id messageDictionary) {
     const char *commandText = CCB_UTF8(message);
     const char *playerIDText = CCB_UTF8(playerID);
 
-    /* Only real slash commands from an identified, currently connected player. */
-    if (!commandText || commandText[0] != '/' ||
-        !playerIDText || playerIDText[0] == '\0' ||
+    /* Normal chat must continue through the original chat handler. */
+    if (!commandText || commandText[0] != '/') {
+        CCB_DrainPool(pool);
+        return false;
+    }
+
+    /*
+     * Slash commands are consumed here, even if they cannot be dispatched.
+     * Passing them to CCB_RealChat as well would make the game's original
+     * chat path invoke handleCommand:issueClient: a second time.
+     */
+    if (!playerIDText || playerIDText[0] == '\\0' ||
         strnlen(commandText, 513) > 512 ||
         strnlen(playerIDText, 129) > 128) {
+        fprintf(stderr, "[ChatCommandBridge] Rejected malformed slash command.\\n");
         CCB_DrainPool(pool);
-        return;
+        return true;
     }
 
     id server = *(id *)((char *)gameController + CCB_BHServerOffset);
     if (!server || !CCB_IsConnectedPlayer(server, playerID)) {
         fprintf(stderr,
-                "[ChatCommandBridge] Ignored command with no connected player: %s\n",
+                "[ChatCommandBridge] Ignored command with no connected player: %s\\n",
                 playerIDText);
         CCB_DrainPool(pool);
-        return;
+        return true;
     }
 
     Class serverClass = objc_getClass("BHServer");
@@ -145,27 +155,31 @@ static void CCB_DispatchPlayerCommand(id gameController, id messageDictionary) {
         : NULL;
 
     if (!commandMethod) {
-        fprintf(stderr, "[ChatCommandBridge] BHServer command handler not found\n");
+        fprintf(stderr, "[ChatCommandBridge] BHServer command handler not found\\n");
         CCB_DrainPool(pool);
-        return;
+        return true;
     }
 
     /*
      * Resolve the IMP for every command so this enters the complete chain of
-     * command hooks installed by the individual mods.
+     * command hooks installed by the individual mods. Do not send a slash
+     * command through the original chat handler afterwards.
      */
     IMP commandImp = method_getImplementation(commandMethod);
     if (commandImp) {
-        fprintf(stderr, "[ChatCommandBridge] Dispatching %s from %s\n",
+        fprintf(stderr, "[ChatCommandBridge] Dispatching %s from %s\\n",
                 commandText, playerIDText);
         ((CCB_CommandIMP)commandImp)(server, commandSel, message, playerID);
     }
 
     CCB_DrainPool(pool);
+    return true;
 }
 
 static void CCB_HookChat(id self, SEL command, id messageDictionary, CCB_BOOL displayNotification) {
-    CCB_DispatchPlayerCommand(self, messageDictionary);
+    if (CCB_DispatchPlayerCommand(self, messageDictionary)) {
+        return;
+    }
 
     if (CCB_RealChat) {
         CCB_RealChat(self, command, messageDictionary, displayNotification);
