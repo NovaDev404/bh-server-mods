@@ -50,7 +50,6 @@ typedef int (*STP_ObjectTypeIMP)(id, SEL);
 typedef void (*STP_AddObjectUpdateIMP)(id, SEL, id, unsigned char, unsigned char);
 typedef void (*STP_SendAllObjectDataIMP)(id, SEL);
 typedef void (*STP_BoolSetterIMP)(id, SEL, unsigned char);
-typedef unsigned char (*STP_BoolGetterIMP)(id, SEL);
 typedef void (*STP_PerformAfterDelayIMP)(id, SEL, SEL, id, double);
 
 static STP_CommandIMP STP_RealCommand = NULL;
@@ -706,7 +705,12 @@ static void STP_HandleTestCommand(id server, id clientID) {
     }
 
     if (!STP_CallNativeTeleport(blockhead, destination)) {
-        if (!wasServerControlled) STP_SetServerControlled(blockhead, false);
+        if (!wasServerControlled) {
+            STP_SetServerControlled(blockhead, false);
+            STP_SendAuthoritativeBlockheadUpdate(
+                dynamicWorld, blockhead, clientID
+            );
+        }
         STP_SendMessage(server,
             "[ServerTPTest] Native teleport failed or rejected the destination.");
         STP_DrainPool(pool);
