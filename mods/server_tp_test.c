@@ -313,7 +313,7 @@ static id STP_FindServerClient(id dynamicWorld, id clientID) {
     return nil;
 }
 
-static bool STP_SendAuthoritativeBlockheadUpdate(
+static int STP_SendAuthoritativeBlockheadUpdate(
     id dynamicWorld, id blockhead, id clientID
 ) {
     if (!dynamicWorld || !blockhead || !clientID) return false;
@@ -420,7 +420,7 @@ static bool STP_SendAuthoritativeBlockheadUpdate(
     if (!sendMethod || method_getNumberOfArguments(sendMethod) != 2) {
         fprintf(stderr,
                 "[ServerTPTest] ServerClient.sendAllObjectData unavailable; update queued for normal flush.\n");
-        return true;
+        return 0;
     }
 
     char *sendReturnType = method_copyReturnType(sendMethod);
@@ -440,7 +440,7 @@ static bool STP_SendAuthoritativeBlockheadUpdate(
             "[ServerTPTest] Queued reliable Blockhead update for client %s (objectType=%d) and flushed ServerClient.sendAllObjectData.\n",
             STP_UTF8(clientID) ? STP_UTF8(clientID) : "(unknown)",
             objectType);
-    return true;
+    return 1;
 }
 
 static void STP_SendMessage(id server, const char *message) {
@@ -529,15 +529,17 @@ static void STP_HandleTestCommand(id server, id clientID) {
      * connection's queued object data. The generic DynamicWorld
      * sendNetDataIfNeeded method is a client-to-server path, not this route.
      */
-    bool sent = STP_SendAuthoritativeBlockheadUpdate(
+    int sendResult = STP_SendAuthoritativeBlockheadUpdate(
         dynamicWorld, blockhead, clientID
     );
 
+    const char *sendStatus = sendResult > 0
+        ? "sent reliably"
+        : (sendResult == 0 ? "queued for normal send" : "failed; see server log");
     char message[224];
     snprintf(message, sizeof(message),
         "[ServerTPTest] Server position moved from (%d, %d) to (%d, %d). Client update: %s.",
-        current.x, current.y, destination.x, destination.y,
-        sent ? "queued and sent reliably" : "failed; see server log");
+        current.x, current.y, destination.x, destination.y, sendStatus);
     STP_SendMessage(server, message);
 
     fprintf(stderr,
