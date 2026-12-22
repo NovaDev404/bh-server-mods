@@ -8,6 +8,9 @@
  *   /tp coords            Move yourself to your last /coords location.
  *   /tp PlayerName coords (mod/admin) Move PlayerName to their last /coords location.
  *
+ * Teleports are persisted to world_db after a five-second warning and completed
+ * disconnect. The player reconnects at the requested destination.
+ *
  * The optional "coords" destinations are enabled through the exported
  * BH_Coordinates_GetLast() function in coordinates.c.
  */
@@ -21,6 +24,8 @@
 #include <strings.h>
 #include <ctype.h>
 #include <unistd.h>
+#include <limits.h>
+#include <zlib.h>
 #include <pthread.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -49,15 +54,6 @@ typedef struct {
     int32_t x;
     int32_t y;
 } TP_IntPair;
-
-typedef struct {
-    id server;
-    id world;
-    id target;
-    id targetClientID;
-    uint64_t destination;
-    char playerName[128];
-} TP_PendingTeleport;
 
 static TP_CommandIMP TP_RealCommand = NULL;
 static TP_ChatIMP TP_RealChat = NULL;
@@ -291,143 +287,1696 @@ static bool TP_GetSpawnPosition(id world, uint64_t *position) {
     return true;
 }
 
-static void TP_Retain(id object) {
-    if (!object) return;
-    SEL sel = sel_registerName("retain");
-    IMP imp = objc_msg_lookup(object, sel);
-    if (imp) ((TP_ObjectGetterIMP)imp)(object, sel);
+typedef struct {
+    int32_t x;
+    int32_t y;
+} TPR_IntPair;
+
+typedef void (*TPR_CommandIMP)(id, SEL, id, id);
+typedef void (*TPR_ChatIMP)(id, SEL, id, unsigned char, id);
+typedef id (*TPR_ObjectGetterIMP)(id, SEL);
+typedef id (*TPR_ObjectArgIMP)(id, SEL, id);
+typedef unsigned long (*TPR_CountIMP)(id, SEL);
+typedef id (*TPR_ObjectAtIndexIMP)(id, SEL, unsigned long);
+typedef unsigned char (*TPR_BoolArgIMP)(id, SEL, id);
+typedef unsigned char (*TPR_BoolGetterIMP)(id, SEL);
+typedef void (*TPR_VoidObjectIMP)(id, SEL, id);
+typedef unsigned char (*TPR_TeleportIMP)(id, SEL, TPR_IntPair);
+typedef void (*TPR_BoolSetterIMP)(id, SEL, unsigned char);
+typedef long (*TPR_CompareIMP)(id, SEL, id);
+typedef void (*TPR_VoidIMP)(id, SEL);
+typedef id (*TPR_StringFactoryIMP)(id, SEL, const char *);
+typedef const char *(*TPR_UTF8IMP)(id, SEL);
+typedef id (*TPR_AllocIMP)(id, SEL);
+typedef id (*TPR_InitIMP)(id, SEL);
+typedef void (*TPR_DrainIMP)(id, SEL);
+typedef void (*TPR_SetObjectObjectIMP)(id, SEL, id, id);
+typedef void (*TPR_ArrayAddObjectIMP)(id, SEL, id);
+typedef id (*TPR_ArrayAtIndexIMP)(id, SEL, unsigned long);
+typedef const void *(*TPR_DataBytesIMP)(id, SEL);
+typedef void *(*TPR_DataMutableBytesIMP)(id, SEL);
+typedef unsigned long (*TPR_DataLengthIMP)(id, SEL);
+typedef id (*TPR_DataFactoryIMP)(id, SEL, const void *, unsigned long);
+typedef id (*TPR_NumberIntFactoryIMP)(id, SEL, int);
+typedef id (*TPR_NumberDoubleFactoryIMP)(id, SEL, double);
+typedef unsigned long long (*TPR_UInt64ValueIMP)(id, SEL);
+typedef long long (*TPR_Int64ValueIMP)(id, SEL);
+typedef int (*TPR_IntValueIMP)(id, SEL);
+typedef id (*TPR_ParsePropertyListIMP)(id, SEL, id, unsigned long,
+                                       unsigned long *, id *);
+typedef id (*TPR_SerializePropertyListIMP)(id, SEL, id, unsigned long,
+                                           unsigned long, id *);
+typedef int (*TPR_MDBEnvGetPathIMP)(void *, const char **);
+typedef int (*TPR_MDBTxnBeginIMP)(void *, void *, unsigned int, void **);
+typedef int (*TPR_MDBTxnCommitIMP)(void *);
+typedef void (*TPR_MDBTxnAbortIMP)(void *);
+typedef int (*TPR_MDBGetIMP)(void *, unsigned int, void *, void *);
+typedef int (*TPR_MDBPutIMP)(void *, unsigned int, void *, void *, unsigned int);
+typedef const char *(*TPR_MDBStrerrorIMP)(int);
+
+typedef struct {
+    size_t size;
+    void *data;
+} TPR_MDBVal;
+
+#define TPR_RECONNECT_REQUEST_MAGIC UINT32_C(0x54505452)
+
+typedef struct {
+    uint32_t magic;
+    uint32_t attempts;
+    uint32_t dbAttempts;
+    uint32_t kickIssued;
+    uint64_t blockheadID;
+    int32_t x;
+    int32_t y;
+    char playerUUID[65];
+    char playerName[128];
+} TPR_ReconnectRequest;
+
+static TPR_CommandIMP TPR_RealCommand = NULL;
+static TPR_ChatIMP TPR_RealChat = NULL;
+
+static id TPR_CreatePool(void) {
+    Class cls = objc_getClass("NSAutoreleasePool");
+    if (!cls) return nil;
+
+    SEL allocSel = sel_registerName("alloc");
+    IMP allocImp = objc_msg_lookup((id)cls, allocSel);
+    if (!allocImp) return nil;
+
+    id pool = ((TPR_AllocIMP)allocImp)((id)cls, allocSel);
+    if (!pool) return nil;
+
+    SEL initSel = sel_registerName("init");
+    IMP initImp = objc_msg_lookup(pool, initSel);
+    return initImp ? ((TPR_InitIMP)initImp)(pool, initSel) : pool;
 }
 
-static void TP_Release(id object) {
-    if (!object) return;
-    SEL sel = sel_registerName("release");
-    IMP imp = objc_msg_lookup(object, sel);
-    if (imp) ((TP_DrainIMP)imp)(object, sel);
+static void TPR_DrainPool(id pool) {
+    if (!pool) return;
+    SEL sel = sel_registerName("drain");
+    IMP imp = objc_msg_lookup(pool, sel);
+    if (imp) ((TPR_DrainIMP)imp)(pool, sel);
 }
 
-static void TP_SendMessage(id server, const char *message) {
-    if (!server || !message || !TP_RealChat) return;
-    id text = TP_String(message);
-    if (text) {
-        TP_RealChat(server,
-                    sel_registerName("sendChatMessage:displayNotification:sendToClients:"),
-                    text, 1, nil);
+static id TPR_String(const char *value) {
+    if (!value) return nil;
+    Class cls = objc_getClass("NSString");
+    if (!cls) return nil;
+
+    SEL sel = sel_registerName("stringWithUTF8String:");
+    IMP imp = objc_msg_lookup((id)cls, sel);
+    return imp ? ((TPR_StringFactoryIMP)imp)((id)cls, sel, value) : nil;
+}
+
+static const char *TPR_UTF8(id value) {
+    if (!value) return NULL;
+    SEL sel = sel_registerName("UTF8String");
+    IMP imp = objc_msg_lookup(value, sel);
+    return imp ? ((TPR_UTF8IMP)imp)(value, sel) : NULL;
+}
+
+static id TPR_ObjectIvar(id object, const char *name) {
+    if (!object || !name) return nil;
+    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+    if (!ivar) return nil;
+
+    id value = nil;
+    memcpy(&value, (char *)object + ivar_getOffset(ivar), sizeof(value));
+    return value;
+}
+
+static bool TPR_StringEquals(id left, id right) {
+    if (!left || !right) return false;
+    SEL sel = sel_registerName("isEqualToString:");
+    IMP imp = objc_msg_lookup(left, sel);
+    return imp && ((TPR_BoolArgIMP)imp)(left, sel, right) != 0;
+}
+
+static id TPR_GetWorld(id server) {
+    return TPR_ObjectIvar(server, "world");
+}
+
+static id TPR_GetDynamicWorld(id world) {
+    return TPR_ObjectIvar(world, "dynamicWorld");
+}
+
+static bool TPR_IsActiveBlockhead(id blockhead) {
+    if (!blockhead) return false;
+
+    SEL sel = sel_registerName("isCurrentlyActiveBlockheadAccordingToNetData");
+    Method method = class_getInstanceMethod(object_getClass(blockhead), sel);
+    if (!method) {
+        fprintf(stderr,
+                "[Teleportation] Active-blockhead getter unavailable on %s.\n",
+                class_getName(object_getClass(blockhead)));
+        return false;
     }
+
+    IMP imp = method_getImplementation(method);
+    return imp && ((TPR_BoolGetterIMP)imp)(blockhead, sel) != 0;
 }
 
-static bool TP_ApplyPosition(id target, uint64_t destination) {
-    if (!target) return false;
+static id TPR_FindActiveBlockhead(id dynamicWorld, id clientID) {
+    if (!dynamicWorld || !clientID) return nil;
 
-    SEL teleportSel = sel_registerName("teleportToPos:");
-    Method teleportMethod = class_getInstanceMethod(object_getClass(target), teleportSel);
-    if (teleportMethod) {
-        IMP imp = method_getImplementation(teleportMethod);
-        if (imp) ((TP_VoidPositionIMP)imp)(target, teleportSel, destination);
+    id blockheads = TPR_ObjectIvar(dynamicWorld, "netBlockheads");
+    if (!blockheads) return nil;
+
+    SEL countSel = sel_registerName("count");
+    SEL indexSel = sel_registerName("objectAtIndex:");
+    IMP countImp = objc_msg_lookup(blockheads, countSel);
+    IMP indexImp = objc_msg_lookup(blockheads, indexSel);
+    if (!countImp || !indexImp) return nil;
+
+    unsigned long count = ((TPR_CountIMP)countImp)(blockheads, countSel);
+
+    for (unsigned long i = 0; i < count; i++) {
+        id blockhead = ((TPR_ObjectAtIndexIMP)indexImp)(blockheads, indexSel, i);
+        if (!blockhead) continue;
+
+        id blockheadClientID = TPR_ObjectIvar(blockhead, "clientID");
+        if (!TPR_StringEquals(blockheadClientID, clientID)) continue;
+
+        bool active = TPR_IsActiveBlockhead(blockhead);
+        fprintf(stderr,
+                "[Teleportation] Client-ID candidate %p active=%d.\n",
+                blockhead, active ? 1 : 0);
+        if (active) return blockhead;
     }
 
-    /* Keep the save-state position exact even if the visual teleport method
-       performs additional movement bookkeeping. */
-    return TP_SetUInt64Ivar(target, "pos", destination);
+    return nil;
 }
 
-static bool TP_KickForReconnect(id server, id targetClientID) {
-    if (!server || !targetClientID) return false;
-    SEL sel = sel_registerName("delayedDisconnectPlayerDueToKickWithID:");
+static id TPR_FindBlockheadByName(id dynamicWorld, const char *name) {
+    if (!dynamicWorld || !name || !*name) return nil;
+
+    id blockheads = TPR_ObjectIvar(dynamicWorld, "netBlockheads");
+    if (!blockheads) return nil;
+
+    id wanted = TPR_String(name);
+    if (!wanted) return nil;
+
+    SEL countSel = sel_registerName("count");
+    SEL indexSel = sel_registerName("objectAtIndex:");
+    SEL compareSel = sel_registerName("caseInsensitiveCompare:");
+    IMP countImp = objc_msg_lookup(blockheads, countSel);
+    IMP indexImp = objc_msg_lookup(blockheads, indexSel);
+    if (!countImp || !indexImp) return nil;
+
+    unsigned long count = ((TPR_CountIMP)countImp)(blockheads, countSel);
+
+    for (unsigned long i = 0; i < count; i++) {
+        id blockhead = ((TPR_ObjectAtIndexIMP)indexImp)(blockheads, indexSel, i);
+        if (!blockhead) continue;
+
+        id playerName = TPR_ObjectIvar(blockhead, "clientName");
+        if (!playerName) continue;
+
+        IMP compareImp = objc_msg_lookup(playerName, compareSel);
+        if (!compareImp ||
+            ((TPR_CompareIMP)compareImp)(playerName, compareSel, wanted) != 0) {
+            continue;
+        }
+
+        bool active = TPR_IsActiveBlockhead(blockhead);
+        fprintf(stderr,
+                "[Teleportation] Name candidate '%s' %p active=%d.\n",
+                name, blockhead, active ? 1 : 0);
+        if (active) return blockhead;
+    }
+
+    return nil;
+}
+
+static id TPR_PlayerNameForID(id server, id clientID) {
+    if (!server || !clientID) return nil;
+
+    SEL sel = sel_registerName("playerNameForPlayerWithIDIncludingOldPlayers:");
     Method method = class_getInstanceMethod(object_getClass(server), sel);
-    if (!method) return false;
+    if (!method) return nil;
 
-    ((TP_VoidObjectIMP)method_getImplementation(method))(server, sel, targetClientID);
+    return ((TPR_ObjectArgIMP)method_getImplementation(method))(server, sel, clientID);
+}
+
+static bool TPR_GetSpawnPosition(id world, uint64_t *position) {
+    if (!world || !position) return false;
+
+    Ivar ivar = class_getInstanceVariable(object_getClass(world), "startPortalPos");
+    if (!ivar) return false;
+
+    TPR_IntPair spawn = {0, 0};
+    memcpy(&spawn, (char *)world + ivar_getOffset(ivar), sizeof(spawn));
+
+    *position = ((uint64_t)(uint32_t)spawn.y << 32) | (uint32_t)spawn.x;
     return true;
 }
 
-static void TP_SaveBlockheads(id world) {
-    if (!world) return;
-    SEL sel = sel_registerName("saveBlockheads");
-    Method method = class_getInstanceMethod(object_getClass(world), sel);
-    if (method) ((TP_VoidIMP)method_getImplementation(method))(world, sel);
+static bool TPR_IsConnected(id server, id clientID) {
+    if (!server || !clientID) return false;
+
+    SEL sel = sel_registerName("connectedClientIDs");
+    Method method = class_getInstanceMethod(object_getClass(server), sel);
+    if (!method) return false;
+
+    id connectedIDs = ((TPR_ObjectGetterIMP)method_getImplementation(method))(server, sel);
+    if (!connectedIDs) return false;
+
+    SEL containsSel = sel_registerName("containsObject:");
+    IMP containsImp = objc_msg_lookup(connectedIDs, containsSel);
+    return containsImp &&
+        ((TPR_BoolArgIMP)containsImp)(connectedIDs, containsSel, clientID) != 0;
 }
 
-static void *TP_RunPendingTeleport(void *opaque) {
-    TP_PendingTeleport *pending = (TP_PendingTeleport *)opaque;
-    if (!pending) return NULL;
+static void TPR_SendMessage(id server, const char *message) {
+    if (!server || !message || !TPR_RealChat) return;
 
-    id pool = TP_CreatePool();
-    sleep(5);
+    id text = TPR_String(message);
+    if (text) {
+        TPR_RealChat(
+            server,
+            sel_registerName("sendChatMessage:displayNotification:sendToClients:"),
+            text,
+            1,
+            nil
+        );
+    }
+}
 
-    if (!TP_IsConnected(pending->server, pending->targetClientID)) {
-        char message[220];
-        snprintf(message, sizeof(message),
-                 "[Teleport] %s disconnected before the teleport; cancelled.",
-                 pending->playerName);
-        TP_SendMessage(pending->server, message);
-    } else if (!TP_KickForReconnect(pending->server, pending->targetClientID)) {
-        TP_SendMessage(pending->server,
-                       "[Teleport] The server's kick method was unavailable; teleport cancelled.");
-    } else if (!TP_ApplyPosition(pending->target, pending->destination)) {
-        TP_SendMessage(pending->server,
-                       "[Teleport] The Blockhead position field was unavailable.");
-    } else {
-        TP_SaveBlockheads(pending->world);
+static bool TPR_GetBlockheadPosition(id blockhead, TPR_IntPair *position) {
+    if (!blockhead || !position) return false;
 
-        int32_t x, y;
-        TP_UnpackPosition(pending->destination, &x, &y);
-        char message[256];
-        snprintf(message, sizeof(message),
-                 "[Teleport] %s moved to %d, %d. Rejoin the world to continue.",
-                 pending->playerName, (int)x, (int)y);
-        TP_SendMessage(pending->server, message);
+    Ivar ivar = class_getInstanceVariable(object_getClass(blockhead), "pos");
+    if (!ivar) return false;
+
+    memcpy(position, (char *)blockhead + ivar_getOffset(ivar), sizeof(*position));
+    return true;
+}
+
+static bool TPR_CallNativeTeleport(id blockhead, uint64_t packedPosition) {
+    if (!blockhead) return false;
+
+    SEL sel = sel_registerName("teleportToPos:");
+    Method method = class_getInstanceMethod(object_getClass(blockhead), sel);
+    if (!method) {
+        fprintf(stderr, "[Teleportation] Blockhead.teleportToPos: method not found on %s.\n",
+                class_getName(object_getClass(blockhead)));
+        return false;
     }
 
-    TP_Release(pending->targetClientID);
-    TP_Release(pending->target);
-    TP_Release(pending->world);
-    TP_Release(pending->server);
-    free(pending);
-    TP_DrainPool(pool);
-    return NULL;
+    IMP imp = method_getImplementation(method);
+    if (!imp) return false;
+
+    /*
+     * Binary method encoding: C24@0:8{?=ii}16.
+     * C is the one-byte BOOL return; {?=ii} is the two-int position pair.
+     */
+    TPR_IntPair destination = {
+        (int32_t)(uint32_t)(packedPosition & UINT64_C(0xffffffff)),
+        (int32_t)(uint32_t)(packedPosition >> 32)
+    };
+
+    TPR_IntPair before = {0, 0};
+    if (TPR_GetBlockheadPosition(blockhead, &before) &&
+        before.x == destination.x && before.y == destination.y) {
+        fprintf(stderr,
+                "[Teleportation] Blockhead is already at destination (%d, %d); treating this as an already-completed teleport.\n",
+                destination.x, destination.y);
+        return true;
+    }
+
+    const char *encoding = method_getTypeEncoding(method);
+    fprintf(stderr,
+            "[Teleportation] Calling teleportToPos: (%d, %d), encoding=%s.\n",
+            destination.x, destination.y, encoding ? encoding : "unknown");
+
+    unsigned char success = ((TPR_TeleportIMP)imp)(blockhead, sel, destination);
+    if (!success) {
+        fprintf(stderr,
+                "[Teleportation] Native teleport rejected destination (%d, %d).\n",
+                destination.x, destination.y);
+        return false;
+    }
+
+    TPR_IntPair actual = {0, 0};
+    if (!TPR_GetBlockheadPosition(blockhead, &actual)) {
+        fprintf(stderr,
+                "[Teleportation] Native method returned success but Blockhead.pos could not be read.\n");
+        return false;
+    }
+
+    fprintf(stderr,
+            "[Teleportation] Native method returned success; Blockhead.pos is (%d, %d).\n",
+            actual.x, actual.y);
+
+    if (actual.x != destination.x || actual.y != destination.y) {
+        fprintf(stderr,
+                "[Teleportation] Position verification failed: expected (%d, %d), found (%d, %d).\n",
+                destination.x, destination.y, actual.x, actual.y);
+        return false;
+    }
+
+    return true;
+}
+
+static bool TPR_SaveBlockheads(id dynamicWorld) {
+    if (!dynamicWorld) {
+        fprintf(stderr, "[Teleportation] Cannot save Blockheads: DynamicWorld is null.\n");
+        return false;
+    }
+
+    SEL sel = sel_registerName("saveBlockheads");
+    Method method = class_getInstanceMethod(object_getClass(dynamicWorld), sel);
+    if (!method) {
+        fprintf(stderr,
+                "[Teleportation] DynamicWorld.saveBlockheads is unavailable on %s.\n",
+                class_getName(object_getClass(dynamicWorld)));
+        return false;
+    }
+
+    const char *encoding = method_getTypeEncoding(method);
+    if (method_getNumberOfArguments(method) != 2 ||
+        !encoding || encoding[0] != 'v') {
+        fprintf(stderr,
+                "[Teleportation] Unexpected saveBlockheads signature: %s.\n",
+                encoding ? encoding : "unknown");
+        return false;
+    }
+
+    ((TPR_VoidIMP)method_getImplementation(method))(dynamicWorld, sel);
+    fprintf(stderr,
+            "[Teleportation] Called DynamicWorld.saveBlockheads on %p.\n",
+            dynamicWorld);
+    return true;
+}
+
+static bool TPR_SendNetUpdate(id dynamicWorld, id blockhead) {
+    if (!dynamicWorld || !blockhead) return false;
+
+    SEL sel = sel_registerName("sendNetDataIfNeededForObject:isCreation:");
+    Method method = class_getInstanceMethod(object_getClass(dynamicWorld), sel);
+    if (!method) {
+        fprintf(stderr,
+                "[Teleportation] DynamicWorld.sendNetDataIfNeededForObject:isCreation: is unavailable.\n");
+        return false;
+    }
+
+    char *returnType = method_copyReturnType(method);
+    char *objectType = method_copyArgumentType(method, 2);
+    char *creationType = method_copyArgumentType(method, 3);
+    const char *encoding = method_getTypeEncoding(method);
+    bool valid = method_getNumberOfArguments(method) == 4 &&
+                 returnType && returnType[0] == 'v' &&
+                 objectType && objectType[0] == '@' &&
+                 creationType &&
+                 (creationType[0] == 'C' || creationType[0] == 'c' ||
+                  creationType[0] == 'B');
+
+    fprintf(stderr,
+            "[Teleportation] Network-send method encoding=%s valid=%d.\n",
+            encoding ? encoding : "unknown", valid ? 1 : 0);
+
+    free(returnType);
+    free(objectType);
+    free(creationType);
+
+    if (!valid) return false;
+
+    typedef void (*TPR_SendNetDataIMP)(id, SEL, id, unsigned char);
+    ((TPR_SendNetDataIMP)method_getImplementation(method))(
+        dynamicWorld, sel, blockhead, 0
+    );
+
+    fprintf(stderr,
+            "[Teleportation] Requested normal network update for Blockhead %p.\n",
+            blockhead);
+
+    SEL clientUpdateSel = sel_registerName("updateNetDataForClient:");
+    Method clientUpdateMethod = class_getInstanceMethod(
+        object_getClass(blockhead), clientUpdateSel
+    );
+    const char *clientUpdateEncoding = clientUpdateMethod
+        ? method_getTypeEncoding(clientUpdateMethod) : NULL;
+    fprintf(stderr,
+            "[Teleportation] Blockhead.updateNetDataForClient: candidate encoding=%s.\n",
+            clientUpdateEncoding ? clientUpdateEncoding : "unavailable");
+    return true;
+}
+
+static bool TPR_ScheduleSelector(id server, const char *selectorName,
+                                 IMP callback, id object, double delay);
+static bool TPR_DisconnectForReconnect(id server, id clientID);
+
+static bool TPR_GetServerControlState(id blockhead, bool *enabled) {
+    if (!blockhead || !enabled) return false;
+
+    SEL sel = sel_registerName("isClientBlockheadBeingControlledByServer");
+    Method method = class_getInstanceMethod(object_getClass(blockhead), sel);
+    if (!method || method_getNumberOfArguments(method) != 2) return false;
+
+    char *returnType = method_copyReturnType(method);
+    bool valid = returnType &&
+                 (returnType[0] == 'C' || returnType[0] == 'c' ||
+                  returnType[0] == 'B');
+    free(returnType);
+    if (!valid) return false;
+
+    *enabled = ((TPR_BoolGetterIMP)method_getImplementation(method))(
+        blockhead, sel
+    ) != 0;
+    return true;
+}
+
+static bool TPR_SetServerControlled(id blockhead, bool enabled) {
+    if (!blockhead) return false;
+
+    SEL sel = sel_registerName("setIsClientBlockheadBeingControlledByServer:");
+    Method method = class_getInstanceMethod(object_getClass(blockhead), sel);
+    if (!method) {
+        fprintf(stderr,
+                "[Teleportation] Server-control setter unavailable on %s.\n",
+                class_getName(object_getClass(blockhead)));
+        return false;
+    }
+
+    const char *encoding = method_getTypeEncoding(method);
+    char *returnType = method_copyReturnType(method);
+    char *valueType = method_copyArgumentType(method, 2);
+    bool valid = method_getNumberOfArguments(method) == 3 &&
+                 returnType && returnType[0] == 'v' &&
+                 valueType &&
+                 (valueType[0] == 'C' || valueType[0] == 'c' ||
+                  valueType[0] == 'B');
+    fprintf(stderr,
+            "[Teleportation] Server-control setter encoding=%s valid=%d value=%d.\n",
+            encoding ? encoding : "unknown", valid ? 1 : 0, enabled ? 1 : 0);
+    free(returnType);
+    free(valueType);
+    if (!valid) return false;
+
+    ((TPR_BoolSetterIMP)method_getImplementation(method))(
+        blockhead, sel, enabled ? 1 : 0
+    );
+
+    bool actual = false;
+    if (TPR_GetServerControlState(blockhead, &actual)) {
+        fprintf(stderr,
+                "[Teleportation] Server-control readback=%d expected=%d.\n",
+                actual ? 1 : 0, enabled ? 1 : 0);
+    } else {
+        fprintf(stderr,
+                "[Teleportation] Server-control getter unavailable for readback.\n");
+    }
+    return true;
+}
+
+static void TPR_RestoreControlAfterDelay(id server, SEL selector, id blockhead) {
+    (void)server;
+    (void)selector;
+
+    TPR_IntPair position = {0, 0};
+    bool hasPosition = TPR_GetBlockheadPosition(blockhead, &position);
+    bool serverControlled = false;
+    bool hasControlState = TPR_GetServerControlState(blockhead, &serverControlled);
+    fprintf(stderr,
+            "[Teleportation] Two-second check before restoring control: pos=%s(%d,%d) server-controlled=%s%d.\n",
+            hasPosition ? "" : "unavailable ",
+            position.x, position.y,
+            hasControlState ? "" : "unavailable ",
+            hasControlState ? (serverControlled ? 1 : 0) : -1);
+
+    if (TPR_SetServerControlled(blockhead, false)) {
+        fprintf(stderr,
+                "[Teleportation] Restored client control after temporary server authority.\n");
+    }
+}
+
+static id TPR_FindBlockheadInCollection(id collection, id clientID,
+                                       const char *playerName) {
+    if (!collection) return nil;
+
+    SEL countSel = sel_registerName("count");
+    SEL indexSel = sel_registerName("objectAtIndex:");
+    IMP countImp = objc_msg_lookup(collection, countSel);
+    IMP indexImp = objc_msg_lookup(collection, indexSel);
+    if (!countImp || !indexImp) return nil;
+
+    id wanted = playerName && *playerName ? TPR_String(playerName) : nil;
+    SEL compareSel = sel_registerName("caseInsensitiveCompare:");
+    id firstClientMatch = nil;
+    id firstNameMatch = nil;
+    unsigned long count = ((TPR_CountIMP)countImp)(collection, countSel);
+    for (unsigned long i = 0; i < count; i++) {
+        id blockhead = ((TPR_ObjectAtIndexIMP)indexImp)(collection, indexSel, i);
+        if (!blockhead) continue;
+
+        id blockheadClientID = TPR_ObjectIvar(blockhead, "clientID");
+        bool clientMatch = clientID &&
+            TPR_StringEquals(blockheadClientID, clientID);
+
+        bool nameMatch = false;
+        if (wanted) {
+            id name = TPR_ObjectIvar(blockhead, "clientName");
+            if (name) {
+                IMP compareImp = objc_msg_lookup(name, compareSel);
+                nameMatch = compareImp &&
+                    ((TPR_CompareIMP)compareImp)(name, compareSel, wanted) == 0;
+            }
+        }
+
+        bool active = TPR_IsActiveBlockhead(blockhead);
+        if (clientMatch && active) return blockhead;
+        if (nameMatch && active) return blockhead;
+
+        if (clientMatch && !firstClientMatch) firstClientMatch = blockhead;
+        if (nameMatch && !firstNameMatch) firstNameMatch = blockhead;
+    }
+
+    return firstClientMatch ? firstClientMatch : firstNameMatch;
+}
+
+static id TPR_FindBlockheadAfterDisconnect(id dynamicWorld, id clientID,
+                                           const char *playerName) {
+    if (!dynamicWorld) return nil;
+
+    const char *selectors[] = {
+        "allBlockheadsIncludingNet",
+        "localAndDisconnectedClientBlockheads",
+        NULL
+    };
+
+    for (unsigned i = 0; selectors[i]; i++) {
+        SEL sel = sel_registerName(selectors[i]);
+        Method method = class_getInstanceMethod(object_getClass(dynamicWorld), sel);
+        if (!method) continue;
+
+        id collection = ((TPR_ObjectGetterIMP)method_getImplementation(method))(
+            dynamicWorld, sel
+        );
+        id found = TPR_FindBlockheadInCollection(collection, clientID, playerName);
+        fprintf(stderr,
+                "[Teleportation] Post-disconnect search %s: collection=%p class=%s result=%p.\n",
+                selectors[i], collection,
+                collection ? class_getName(object_getClass(collection)) : "nil",
+                found);
+        if (found) return found;
+    }
+
+    id netBlockheads = TPR_ObjectIvar(dynamicWorld, "netBlockheads");
+    id found = TPR_FindBlockheadInCollection(netBlockheads, clientID, playerName);
+    fprintf(stderr,
+            "[Teleportation] Post-disconnect fallback netBlockheads=%p result=%p.\n",
+            netBlockheads, found);
+    return found;
+}
+
+static bool TPR_ScheduleSelector(id server, const char *selectorName,
+                                 IMP callback, id object, double delay) {
+    if (!server || !selectorName || !callback) return false;
+
+    Class cls = object_getClass(server);
+    SEL callbackSel = sel_registerName(selectorName);
+    Method callbackMethod = class_getInstanceMethod(cls, callbackSel);
+    if (!callbackMethod) {
+        if (!class_addMethod(cls, callbackSel, callback, "v@:@")) {
+            fprintf(stderr,
+                    "[Teleportation] Could not register callback %s.\n",
+                    selectorName);
+            return false;
+        }
+        callbackMethod = class_getInstanceMethod(cls, callbackSel);
+    }
+
+    SEL performSel = sel_registerName("performSelector:withObject:afterDelay:");
+    Method performMethod = class_getInstanceMethod(cls, performSel);
+    if (!callbackMethod || !performMethod) return false;
+
+    char *returnType = method_copyReturnType(performMethod);
+    char *selectorType = method_copyArgumentType(performMethod, 2);
+    char *objectType = method_copyArgumentType(performMethod, 3);
+    char *delayType = method_copyArgumentType(performMethod, 4);
+    bool valid = method_getNumberOfArguments(performMethod) == 5 &&
+                 returnType && returnType[0] == 'v' &&
+                 selectorType && selectorType[0] == ':' &&
+                 objectType && objectType[0] == '@' &&
+                 delayType && delayType[0] == 'd';
+    free(returnType);
+    free(selectorType);
+    free(objectType);
+    free(delayType);
+    if (!valid) {
+        fprintf(stderr,
+                "[Teleportation] Invalid performSelector:withObject:afterDelay: signature.\n");
+        return false;
+    }
+
+    typedef void (*TPR_PerformAfterDelayIMP)(id, SEL, SEL, id, double);
+    ((TPR_PerformAfterDelayIMP)method_getImplementation(performMethod))(
+        server, performSel, callbackSel, object, delay
+    );
+    return true;
+}
+
+static void *TPR_ReadPointerIvar(id object, const char *name) {
+    if (!object || !name) return NULL;
+    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+    if (!ivar) return NULL;
+    void *value = NULL;
+    memcpy(&value, (char *)object + ivar_getOffset(ivar), sizeof(value));
+    return value;
+}
+
+static bool TPR_ReadUInt32Ivar(id object, const char *name, uint32_t *value) {
+    if (!object || !name || !value) return false;
+    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+    if (!ivar) return false;
+    const char *encoding = ivar_getTypeEncoding(ivar);
+    if (encoding && encoding[0] != 'I' && encoding[0] != 'i' &&
+        encoding[0] != 'L' && encoding[0] != 'l') {
+        fprintf(stderr, "[Teleportation] Ivar %s has unexpected encoding %s.\n",
+                name, encoding);
+        return false;
+    }
+    memcpy(value, (char *)object + ivar_getOffset(ivar), sizeof(*value));
+    return true;
+}
+
+static bool TPR_ReadUInt64Ivar(id object, const char *name, uint64_t *value) {
+    if (!object || !name || !value) return false;
+    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+    if (!ivar) return false;
+    const char *encoding = ivar_getTypeEncoding(ivar);
+    const char *storage = (char *)object + ivar_getOffset(ivar);
+
+    if (encoding && (encoding[0] == 'I' || encoding[0] == 'i')) {
+        uint32_t narrowValue = 0;
+        memcpy(&narrowValue, storage, sizeof(narrowValue));
+        *value = (uint64_t)narrowValue;
+        return true;
+    }
+
+    if (encoding && (encoding[0] == 'Q' || encoding[0] == 'q' ||
+                     encoding[0] == 'L' || encoding[0] == 'l')) {
+        memcpy(value, storage, sizeof(*value));
+        return true;
+    }
+
+    fprintf(stderr, "[Teleportation] Ivar %s has unsupported ID encoding %s.\n",
+            name, encoding ? encoding : "unavailable");
+    return false;
+}
+
+static id TPR_CreateFoundationData(const void *bytes, size_t length,
+                                   bool mutableData) {
+    if (!bytes || !length || length > ULONG_MAX) return nil;
+    Class cls = objc_getClass(mutableData ? "NSMutableData" : "NSData");
+    if (!cls) return nil;
+    SEL sel = sel_registerName("dataWithBytes:length:");
+    IMP imp = objc_msg_lookup((id)cls, sel);
+    return imp ? ((TPR_DataFactoryIMP)imp)(
+        (id)cls, sel, bytes, (unsigned long)length
+    ) : nil;
+}
+
+static bool TPR_GetFoundationDataBytes(id data, const void **bytes,
+                                       size_t *length) {
+    if (!data || !bytes || !length) return false;
+    SEL bytesSel = sel_registerName("bytes");
+    SEL lengthSel = sel_registerName("length");
+    IMP bytesImp = objc_msg_lookup(data, bytesSel);
+    IMP lengthImp = objc_msg_lookup(data, lengthSel);
+    if (!bytesImp || !lengthImp) return false;
+    *bytes = ((TPR_DataBytesIMP)bytesImp)(data, bytesSel);
+    *length = (size_t)((TPR_DataLengthIMP)lengthImp)(data, lengthSel);
+    return *bytes != NULL && *length > 0;
+}
+
+static bool TPR_Gunzip(const unsigned char *input, size_t inputLength,
+                       unsigned char **output, size_t *outputLength) {
+    if (!input || !inputLength || !output || !outputLength ||
+        inputLength > UINT_MAX || inputLength > 128U * 1024U * 1024U)
+        return false;
+
+    z_stream stream;
+    memset(&stream, 0, sizeof(stream));
+    int status = inflateInit2(&stream, MAX_WBITS + 16);
+    if (status != Z_OK) {
+        fprintf(stderr, "[Teleportation] inflateInit2 failed: %d.\n", status);
+        return false;
+    }
+
+    size_t capacity = inputLength * 2 + 65536;
+    if (capacity < 65536) capacity = 65536;
+    if (capacity > 256U * 1024U * 1024U)
+        capacity = 256U * 1024U * 1024U;
+    unsigned char *buffer = malloc(capacity);
+    if (!buffer) {
+        inflateEnd(&stream);
+        return false;
+    }
+
+    stream.next_in = (Bytef *)input;
+    stream.avail_in = (uInt)inputLength;
+
+    while (true) {
+        size_t produced = (size_t)stream.total_out;
+        if (produced >= capacity) {
+            if (capacity >= 256U * 1024U * 1024U) {
+                status = Z_MEM_ERROR;
+                break;
+            }
+            size_t nextCapacity = capacity * 2;
+            if (nextCapacity > 256U * 1024U * 1024U)
+                nextCapacity = 256U * 1024U * 1024U;
+            unsigned char *next = realloc(buffer, nextCapacity);
+            if (!next) {
+                status = Z_MEM_ERROR;
+                break;
+            }
+            buffer = next;
+            capacity = nextCapacity;
+        }
+        stream.next_out = buffer + produced;
+        stream.avail_out = (uInt)(capacity - produced);
+        status = inflate(&stream, Z_NO_FLUSH);
+        if (status == Z_STREAM_END) break;
+        if (status != Z_OK) break;
+        if (stream.avail_in == 0 && stream.avail_out != 0) {
+            status = Z_DATA_ERROR;
+            break;
+        }
+    }
+
+    size_t produced = (size_t)stream.total_out;
+    inflateEnd(&stream);
+    if (status != Z_STREAM_END || produced == 0) {
+        fprintf(stderr,
+                "[Teleportation] Gzip decompression failed: status=%d input=%zu output=%zu.\n",
+                status, inputLength, produced);
+        free(buffer);
+        return false;
+    }
+
+    *output = buffer;
+    *outputLength = produced;
+    return true;
+}
+
+static bool TPR_Gzip(const unsigned char *input, size_t inputLength,
+                     unsigned char **output, size_t *outputLength) {
+    if (!input || !inputLength || !output || !outputLength ||
+        inputLength > UINT_MAX || inputLength > 128U * 1024U * 1024U)
+        return false;
+
+    z_stream stream;
+    memset(&stream, 0, sizeof(stream));
+    int status = deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
+                              MAX_WBITS + 16, 8, Z_DEFAULT_STRATEGY);
+    if (status != Z_OK) {
+        fprintf(stderr, "[Teleportation] deflateInit2 failed: %d.\n", status);
+        return false;
+    }
+
+    size_t capacity = inputLength + inputLength / 8 + 65536;
+    if (capacity < 65536) capacity = 65536;
+    unsigned char *buffer = malloc(capacity);
+    if (!buffer) {
+        deflateEnd(&stream);
+        return false;
+    }
+
+    stream.next_in = (Bytef *)input;
+    stream.avail_in = (uInt)inputLength;
+
+    while (true) {
+        size_t produced = (size_t)stream.total_out;
+        if (produced >= capacity) {
+            if (capacity >= 256U * 1024U * 1024U) {
+                status = Z_MEM_ERROR;
+                break;
+            }
+            size_t nextCapacity = capacity * 2;
+            if (nextCapacity > 256U * 1024U * 1024U)
+                nextCapacity = 256U * 1024U * 1024U;
+            unsigned char *next = realloc(buffer, nextCapacity);
+            if (!next) {
+                status = Z_MEM_ERROR;
+                break;
+            }
+            buffer = next;
+            capacity = nextCapacity;
+        }
+        stream.next_out = buffer + produced;
+        stream.avail_out = (uInt)(capacity - produced);
+        status = deflate(&stream, Z_FINISH);
+        if (status == Z_STREAM_END) break;
+        if (status != Z_OK) break;
+    }
+
+    size_t produced = (size_t)stream.total_out;
+    deflateEnd(&stream);
+    if (status != Z_STREAM_END || produced == 0) {
+        fprintf(stderr,
+                "[Teleportation] Gzip compression failed: status=%d input=%zu output=%zu.\n",
+                status, inputLength, produced);
+        free(buffer);
+        return false;
+    }
+
+    *output = buffer;
+    *outputLength = produced;
+    return true;
+}
+
+static id TPR_ParsePropertyList(const unsigned char *bytes, size_t length,
+                                unsigned long *format) {
+    if (!bytes || !length || length > ULONG_MAX) return nil;
+    Class cls = objc_getClass("NSPropertyListSerialization");
+    if (!cls) return nil;
+
+    SEL sel = sel_registerName("propertyListWithData:options:format:error:");
+    Method method = class_getClassMethod(cls, sel);
+    if (!method || method_getNumberOfArguments(method) != 6) {
+        fprintf(stderr, "[Teleportation] Plist parser unavailable.\n");
+        return nil;
+    }
+
+    id data = TPR_CreateFoundationData(bytes, length, false);
+    if (!data) return nil;
+
+    unsigned long parsedFormat = 0;
+    id error = nil;
+    id result = ((TPR_ParsePropertyListIMP)method_getImplementation(method))(
+        (id)cls, sel, data, 2, &parsedFormat, &error
+    );
+    if (!result) {
+        const char *description = TPR_UTF8(error);
+        fprintf(stderr, "[Teleportation] Plist parse failed: %s.\n",
+                description ? description : "unknown Foundation error");
+        return nil;
+    }
+    if (format) *format = parsedFormat;
+    return result;
+}
+
+static id TPR_SerializePropertyList(id propertyList, unsigned long format) {
+    if (!propertyList) return nil;
+    Class cls = objc_getClass("NSPropertyListSerialization");
+    if (!cls) return nil;
+
+    SEL sel = sel_registerName("dataWithPropertyList:format:options:error:");
+    Method method = class_getClassMethod(cls, sel);
+    if (!method || method_getNumberOfArguments(method) != 6) {
+        fprintf(stderr, "[Teleportation] Plist writer unavailable.\n");
+        return nil;
+    }
+
+    id error = nil;
+    id result = ((TPR_SerializePropertyListIMP)method_getImplementation(method))(
+        (id)cls, sel, propertyList, format, 0, &error
+    );
+    if (!result) {
+        const char *description = TPR_UTF8(error);
+        fprintf(stderr, "[Teleportation] Plist serialisation failed: %s.\n",
+                description ? description : "unknown Foundation error");
+    }
+    return result;
+}
+
+static id TPR_DictionaryValue(id dictionary, id key) {
+    if (!dictionary || !key) return nil;
+    SEL sel = sel_registerName("objectForKey:");
+    Method method = class_getInstanceMethod(object_getClass(dictionary), sel);
+    return method ? ((TPR_ObjectArgIMP)method_getImplementation(method))(
+        dictionary, sel, key
+    ) : nil;
+}
+
+static bool TPR_NumberToUInt64(id number, uint64_t *value) {
+    if (!number || !value) return false;
+
+    SEL sel = sel_registerName("unsignedLongLongValue");
+    Method method = class_getInstanceMethod(object_getClass(number), sel);
+    if (method) {
+        *value = (uint64_t)((TPR_UInt64ValueIMP)
+            method_getImplementation(method))(number, sel);
+        return true;
+    }
+
+    sel = sel_registerName("longLongValue");
+    method = class_getInstanceMethod(object_getClass(number), sel);
+    if (!method) return false;
+
+    long long signedValue = ((TPR_Int64ValueIMP)
+        method_getImplementation(method))(number, sel);
+    if (signedValue < 0) return false;
+    *value = (uint64_t)signedValue;
+    return true;
+}
+
+static id TPR_UnwrapSerializedObject(id object) {
+    if (!object) return nil;
+    id uniqueKey = TPR_String("uniqueID");
+    if (TPR_DictionaryValue(object, uniqueKey)) return object;
+
+    SEL countSel = sel_registerName("count");
+    SEL indexSel = sel_registerName("objectAtIndex:");
+    Method countMethod = class_getInstanceMethod(object_getClass(object), countSel);
+    Method indexMethod = class_getInstanceMethod(object_getClass(object), indexSel);
+    if (!countMethod || !indexMethod) return nil;
+
+    unsigned long count = ((TPR_CountIMP)
+        method_getImplementation(countMethod))(object, countSel);
+    if (count != 1) return nil;
+
+    id inner = ((TPR_ArrayAtIndexIMP)
+        method_getImplementation(indexMethod))(object, indexSel, 0);
+    return inner && TPR_DictionaryValue(inner, uniqueKey) ? inner : nil;
+}
+
+static id TPR_FindSerializedBlockhead(id propertyList, uint64_t wantedID) {
+    id dynamicObjects = TPR_DictionaryValue(
+        propertyList, TPR_String("dynamicObjects")
+    );
+    if (!dynamicObjects) {
+        fprintf(stderr, "[Teleportation] Plist has no dynamicObjects key.\n");
+        return nil;
+    }
+
+    SEL countSel = sel_registerName("count");
+    SEL indexSel = sel_registerName("objectAtIndex:");
+    Method countMethod = class_getInstanceMethod(object_getClass(dynamicObjects),
+                                                  countSel);
+    Method indexMethod = class_getInstanceMethod(object_getClass(dynamicObjects),
+                                                  indexSel);
+    if (!countMethod || !indexMethod) {
+        fprintf(stderr, "[Teleportation] dynamicObjects is not an array.\n");
+        return nil;
+    }
+
+    unsigned long count = ((TPR_CountIMP)
+        method_getImplementation(countMethod))(dynamicObjects, countSel);
+    if (count > 100000) {
+        fprintf(stderr, "[Teleportation] Refusing dynamicObjects count %lu.\n",
+                count);
+        return nil;
+    }
+
+    id uniqueKey = TPR_String("uniqueID");
+    for (unsigned long i = 0; i < count; i++) {
+        id object = ((TPR_ArrayAtIndexIMP)
+            method_getImplementation(indexMethod))(dynamicObjects, indexSel, i);
+        id candidate = TPR_UnwrapSerializedObject(object);
+        if (!candidate) continue;
+
+        uint64_t uniqueID = 0;
+        id number = TPR_DictionaryValue(candidate, uniqueKey);
+        if (TPR_NumberToUInt64(number, &uniqueID) && uniqueID == wantedID)
+            return candidate;
+    }
+
+    fprintf(stderr,
+            "[Teleportation] Blockhead uniqueID %llu not found in %lu dynamic objects.\n",
+            (unsigned long long)wantedID, count);
+    return nil;
+}
+
+static bool TPR_ReadNumberInt(id dictionary, const char *keyName, int *value) {
+    if (!dictionary || !keyName || !value) return false;
+    id number = TPR_DictionaryValue(dictionary, TPR_String(keyName));
+    if (!number) return false;
+
+    SEL sel = sel_registerName("intValue");
+    Method method = class_getInstanceMethod(object_getClass(number), sel);
+    if (!method) return false;
+
+    *value = ((TPR_IntValueIMP)method_getImplementation(method))(number, sel);
+    return true;
+}
+
+static bool TPR_UpdateSerializedBlockhead(id propertyList, uint64_t blockheadID,
+                                          int32_t x, int32_t y) {
+    id blockhead = TPR_FindSerializedBlockhead(propertyList, blockheadID);
+    if (!blockhead) return false;
+
+    SEL setSel = sel_registerName("setObject:forKey:");
+    Method setMethod = class_getInstanceMethod(object_getClass(blockhead), setSel);
+    if (!setMethod) {
+        fprintf(stderr, "[Teleportation] Parsed Blockhead dictionary is immutable.\n");
+        return false;
+    }
+
+    Class numberClass = objc_getClass("NSNumber");
+    if (!numberClass) return false;
+    SEL intSel = sel_registerName("numberWithInt:");
+    SEL doubleSel = sel_registerName("numberWithDouble:");
+    IMP intImp = objc_msg_lookup((id)numberClass, intSel);
+    IMP doubleImp = objc_msg_lookup((id)numberClass, doubleSel);
+    if (!intImp || !doubleImp) return false;
+
+    id numberX = ((TPR_NumberIntFactoryIMP)intImp)((id)numberClass, intSel, x);
+    id numberY = ((TPR_NumberIntFactoryIMP)intImp)((id)numberClass, intSel, y);
+    if (!numberX || !numberY) return false;
+
+    int beforeX = 0, beforeY = 0;
+    TPR_ReadNumberInt(blockhead, "pos_x", &beforeX);
+    TPR_ReadNumberInt(blockhead, "pos_y", &beforeY);
+
+    id posXKey = TPR_String("pos_x");
+    id posYKey = TPR_String("pos_y");
+    id floatPosKey = TPR_String("floatPos");
+    if (!posXKey || !posYKey || !floatPosKey) return false;
+
+    ((TPR_SetObjectObjectIMP)method_getImplementation(setMethod))(
+        blockhead, setSel, numberX, posXKey
+    );
+    ((TPR_SetObjectObjectIMP)method_getImplementation(setMethod))(
+        blockhead, setSel, numberY, posYKey
+    );
+
+    if (TPR_DictionaryValue(blockhead, floatPosKey)) {
+        Class arrayClass = objc_getClass("NSMutableArray");
+        if (!arrayClass) return false;
+        SEL arraySel = sel_registerName("array");
+        IMP arrayImp = objc_msg_lookup((id)arrayClass, arraySel);
+        if (!arrayImp) return false;
+
+        id floatArray = ((TPR_ObjectGetterIMP)arrayImp)((id)arrayClass, arraySel);
+        if (!floatArray) return false;
+        SEL addSel = sel_registerName("addObject:");
+        Method addMethod = class_getInstanceMethod(object_getClass(floatArray), addSel);
+        if (!addMethod) return false;
+
+        id floatX = ((TPR_NumberDoubleFactoryIMP)doubleImp)(
+            (id)numberClass, doubleSel, (double)x
+        );
+        id floatY = ((TPR_NumberDoubleFactoryIMP)doubleImp)(
+            (id)numberClass, doubleSel, (double)y
+        );
+        if (!floatX || !floatY) return false;
+
+        ((TPR_ArrayAddObjectIMP)method_getImplementation(addMethod))(
+            floatArray, addSel, floatX
+        );
+        ((TPR_ArrayAddObjectIMP)method_getImplementation(addMethod))(
+            floatArray, addSel, floatY
+        );
+        ((TPR_SetObjectObjectIMP)method_getImplementation(setMethod))(
+            blockhead, setSel, floatArray, floatPosKey
+        );
+    }
+
+    int actualX = 0, actualY = 0;
+    bool valid = TPR_ReadNumberInt(blockhead, "pos_x", &actualX) &&
+                 TPR_ReadNumberInt(blockhead, "pos_y", &actualY) &&
+                 actualX == x && actualY == y;
+    fprintf(stderr,
+            "[Teleportation] Record coordinates: (%d,%d) -> (%d,%d), verified=%d.\n",
+            beforeX, beforeY, actualX, actualY, valid ? 1 : 0);
+    return valid;
+}
+
+static bool TPR_NormalisePlayerUUID(const char *input, char *output,
+                                    size_t outputSize) {
+    if (!input || !output || outputSize < 33) return false;
+    size_t length = 0;
+    for (const char *p = input; *p; p++) {
+        if (*p == '-') continue;
+        if (!isxdigit((unsigned char)*p) || length >= outputSize - 1)
+            return false;
+        output[length++] = (char)tolower((unsigned char)*p);
+    }
+    output[length] = '\0';
+    return length == 32;
+}
+
+static int TPR_UpdateBlockheadRecordInLMDB(id world,
+                                           const TPR_ReconnectRequest *request) {
+    id database = TPR_ObjectIvar(world, "mainDatabase");
+    if (!database) {
+        fprintf(stderr, "[Teleportation] World.mainDatabase unavailable.\n");
+        return 0;
+    }
+
+    id nameObject = TPR_ObjectIvar(database, "name");
+    const char *databaseName = TPR_UTF8(nameObject);
+    if (!databaseName || strcmp(databaseName, "main") != 0) {
+        fprintf(stderr,
+                "[Teleportation] Refusing DB name '%s'; expected main.\n",
+                databaseName ? databaseName : "unavailable");
+        return 0;
+    }
+
+    id environmentObject = TPR_ObjectIvar(database, "databaseEnvironment");
+    if (!environmentObject)
+        environmentObject = TPR_ObjectIvar(world, "databaseEnvironment");
+    if (!environmentObject) {
+        fprintf(stderr, "[Teleportation] DatabaseEnvironment unavailable.\n");
+        return 0;
+    }
+
+    void *environment = TPR_ReadPointerIvar(environmentObject, "env");
+    uint32_t dbi = 0;
+    if (!environment || !TPR_ReadUInt32Ivar(database, "dbi", &dbi)) {
+        fprintf(stderr, "[Teleportation] Could not read LMDB env or DBI.\n");
+        return 0;
+    }
+
+    TPR_MDBEnvGetPathIMP envGetPath =
+        (TPR_MDBEnvGetPathIMP)dlsym(RTLD_DEFAULT, "mdb_env_get_path");
+    TPR_MDBTxnBeginIMP txnBegin =
+        (TPR_MDBTxnBeginIMP)dlsym(RTLD_DEFAULT, "mdb_txn_begin");
+    TPR_MDBTxnCommitIMP txnCommit =
+        (TPR_MDBTxnCommitIMP)dlsym(RTLD_DEFAULT, "mdb_txn_commit");
+    TPR_MDBTxnAbortIMP txnAbort =
+        (TPR_MDBTxnAbortIMP)dlsym(RTLD_DEFAULT, "mdb_txn_abort");
+    TPR_MDBGetIMP dbGet =
+        (TPR_MDBGetIMP)dlsym(RTLD_DEFAULT, "mdb_get");
+    TPR_MDBPutIMP dbPut =
+        (TPR_MDBPutIMP)dlsym(RTLD_DEFAULT, "mdb_put");
+    TPR_MDBStrerrorIMP dbStrerror =
+        (TPR_MDBStrerrorIMP)dlsym(RTLD_DEFAULT, "mdb_strerror");
+    if (!envGetPath || !txnBegin || !txnCommit || !txnAbort ||
+        !dbGet || !dbPut || !dbStrerror) {
+        fprintf(stderr, "[Teleportation] LMDB API exports unavailable.\n");
+        return 0;
+    }
+
+    const char *databasePath = NULL;
+    int pathResult = envGetPath(environment, &databasePath);
+    fprintf(stderr,
+            "[Teleportation] Main DB name=%s dbi=%u env=%p path=%s.\n",
+            databaseName, dbi, environment,
+            pathResult == 0 && databasePath ? databasePath : "unavailable");
+    if (pathResult != 0 || !databasePath ||
+        !strstr(databasePath, "world_db")) {
+        fprintf(stderr,
+                "[Teleportation] Refusing non-world_db LMDB environment.\n");
+        return 0;
+    }
+
+    if (TPR_ReadPointerIvar(environmentObject, "bulkTransaction")) {
+        fprintf(stderr,
+                "[Teleportation] World DB bulk transaction is active; retrying.\n");
+        return 2;
+    }
+
+    char uuid[65];
+    if (!TPR_NormalisePlayerUUID(request->playerUUID, uuid, sizeof(uuid))) {
+        fprintf(stderr, "[Teleportation] Invalid player UUID in request.\n");
+        return 0;
+    }
+
+    char keyBuffer[96];
+    int keyLength = snprintf(keyBuffer, sizeof(keyBuffer), "%s_blockheads", uuid);
+    if (keyLength <= 0 || (size_t)keyLength >= sizeof(keyBuffer)) return 0;
+
+    void *transaction = NULL;
+    int status = txnBegin(environment, NULL, 0, &transaction);
+    if (status != 0 || !transaction) {
+        fprintf(stderr, "[Teleportation] mdb_txn_begin failed: %d (%s).\n",
+                status, dbStrerror(status));
+        return 0;
+    }
+
+    TPR_MDBVal key = {(size_t)keyLength, keyBuffer};
+    TPR_MDBVal value = {0, NULL};
+    status = dbGet(transaction, dbi, &key, &value);
+    if (status != 0 || !value.data || value.size == 0) {
+        fprintf(stderr, "[Teleportation] mdb_get failed: %d (%s).\n",
+                status, dbStrerror(status));
+        txnAbort(transaction);
+        return 0;
+    }
+    if (value.size > 128U * 1024U * 1024U) {
+        fprintf(stderr, "[Teleportation] Blockhead record too large: %zu bytes.\n",
+                value.size);
+        txnAbort(transaction);
+        return 0;
+    }
+
+    const unsigned char *raw = (const unsigned char *)value.data;
+    size_t rawLength = value.size;
+    bool wasGzip = rawLength >= 2 && raw[0] == 0x1f && raw[1] == 0x8b;
+    unsigned char *plistBytes = NULL;
+    size_t plistLength = 0;
+
+    if (wasGzip) {
+        if (!TPR_Gunzip(raw, rawLength, &plistBytes, &plistLength)) {
+            txnAbort(transaction);
+            return 0;
+        }
+    } else {
+        plistBytes = malloc(rawLength);
+        if (!plistBytes) {
+            txnAbort(transaction);
+            return 0;
+        }
+        memcpy(plistBytes, raw, rawLength);
+        plistLength = rawLength;
+    }
+
+    bool binaryPlist = plistLength >= 8 &&
+                       memcmp(plistBytes, "bplist00", 8) == 0;
+    size_t offset = 0;
+    while (offset < plistLength &&
+           (plistBytes[offset] == ' ' || plistBytes[offset] == '\n' ||
+            plistBytes[offset] == '\r' || plistBytes[offset] == '\t'))
+        offset++;
+    bool xmlPlist = plistLength - offset >= 5 &&
+                    memcmp(plistBytes + offset, "<?xml", 5) == 0;
+    if (!binaryPlist && !xmlPlist) {
+        fprintf(stderr,
+                "[Teleportation] Unsupported plist header: %02x %02x %02x %02x.\n",
+                plistLength > 0 ? plistBytes[0] : 0,
+                plistLength > 1 ? plistBytes[1] : 0,
+                plistLength > 2 ? plistBytes[2] : 0,
+                plistLength > 3 ? plistBytes[3] : 0);
+        free(plistBytes);
+        txnAbort(transaction);
+        return 0;
+    }
+
+    unsigned long format = 0;
+    id propertyList = TPR_ParsePropertyList(plistBytes, plistLength, &format);
+    free(plistBytes);
+    if (!propertyList) {
+        txnAbort(transaction);
+        return 0;
+    }
+
+    unsigned long expectedFormat = binaryPlist ? 200UL : 100UL;
+    if (format != expectedFormat) {
+        fprintf(stderr, "[Teleportation] Unexpected plist format %lu.\n", format);
+        txnAbort(transaction);
+        return 0;
+    }
+
+    if (!TPR_UpdateSerializedBlockhead(propertyList, request->blockheadID,
+                                       request->x, request->y)) {
+        txnAbort(transaction);
+        return 0;
+    }
+
+    id serialisedData = TPR_SerializePropertyList(propertyList, format);
+    const void *serialisedBytes = NULL;
+    size_t serialisedLength = 0;
+    if (!TPR_GetFoundationDataBytes(serialisedData, &serialisedBytes,
+                                    &serialisedLength)) {
+        fprintf(stderr, "[Teleportation] Could not obtain serialised plist bytes.\n");
+        txnAbort(transaction);
+        return 0;
+    }
+
+    unsigned char *storedBytes = NULL;
+    size_t storedLength = 0;
+    if (wasGzip) {
+        if (!TPR_Gzip(serialisedBytes, serialisedLength,
+                      &storedBytes, &storedLength)) {
+            txnAbort(transaction);
+            return 0;
+        }
+    } else {
+        storedBytes = malloc(serialisedLength);
+        if (!storedBytes) {
+            txnAbort(transaction);
+            return 0;
+        }
+        memcpy(storedBytes, serialisedBytes, serialisedLength);
+        storedLength = serialisedLength;
+    }
+
+    TPR_MDBVal newValue = {storedLength, storedBytes};
+    status = dbPut(transaction, dbi, &key, &newValue, 0);
+    free(storedBytes);
+    if (status != 0) {
+        fprintf(stderr, "[Teleportation] mdb_put failed: %d (%s).\n",
+                status, dbStrerror(status));
+        txnAbort(transaction);
+        return 0;
+    }
+
+    status = txnCommit(transaction);
+    if (status != 0) {
+        fprintf(stderr, "[Teleportation] mdb_txn_commit failed: %d (%s).\n",
+                status, dbStrerror(status));
+        return 0;
+    }
+
+    fprintf(stderr,
+            "[Teleportation] LMDB committed %s: Blockhead %llu -> (%d,%d), %zu bytes.\n",
+            keyBuffer, (unsigned long long)request->blockheadID,
+            request->x, request->y, storedLength);
+    return 1;
+}
+
+static id TPR_CreateReconnectRequest(const char *playerUUID,
+                                     const char *playerName,
+                                     uint64_t blockheadID,
+                                     int32_t x, int32_t y) {
+    if (!playerUUID || !*playerUUID || !blockheadID) return nil;
+
+    TPR_ReconnectRequest request;
+    memset(&request, 0, sizeof(request));
+    request.magic = TPR_RECONNECT_REQUEST_MAGIC;
+    request.blockheadID = blockheadID;
+    request.x = x;
+    request.y = y;
+    snprintf(request.playerUUID, sizeof(request.playerUUID), "%s", playerUUID);
+    snprintf(request.playerName, sizeof(request.playerName), "%s",
+             playerName && *playerName ? playerName : "Player");
+
+    id data = TPR_CreateFoundationData(&request, sizeof(request), true);
+    if (!data) return nil;
+
+    SEL retainSel = sel_registerName("retain");
+    IMP retainImp = objc_msg_lookup(data, retainSel);
+    if (!retainImp) return nil;
+    ((TPR_ObjectGetterIMP)retainImp)(data, retainSel);
+    return data;
+}
+
+static TPR_ReconnectRequest *TPR_GetReconnectRequest(id object) {
+    if (!object) return NULL;
+
+    SEL bytesSel = sel_registerName("mutableBytes");
+    SEL lengthSel = sel_registerName("length");
+    IMP bytesImp = objc_msg_lookup(object, bytesSel);
+    IMP lengthImp = objc_msg_lookup(object, lengthSel);
+    if (!bytesImp || !lengthImp) return NULL;
+
+    unsigned long length = ((TPR_DataLengthIMP)lengthImp)(object, lengthSel);
+    if (length != sizeof(TPR_ReconnectRequest)) return NULL;
+
+    TPR_ReconnectRequest *request = ((TPR_DataMutableBytesIMP)
+        bytesImp)(object, bytesSel);
+    if (!request || request->magic != TPR_RECONNECT_REQUEST_MAGIC)
+        return NULL;
+    return request;
+}
+
+static void TPR_ReleaseReconnectRequest(id object) {
+    if (!object) return;
+    SEL sel = sel_registerName("release");
+    IMP imp = objc_msg_lookup(object, sel);
+    if (imp) ((TPR_ObjectGetterIMP)imp)(object, sel);
+}
+
+/* -1 means the connection state cannot be checked; 0 disconnected; 1 connected. */
+static int TPR_GetConnectionState(id server, id clientID) {
+    if (!server || !clientID) return -1;
+
+    SEL listSel = sel_registerName("connectedClientIDs");
+    Method listMethod = class_getInstanceMethod(object_getClass(server), listSel);
+    if (!listMethod || method_getNumberOfArguments(listMethod) != 2)
+        return -1;
+
+    char *returnType = method_copyReturnType(listMethod);
+    bool listValid = returnType && returnType[0] == '@';
+    free(returnType);
+    if (!listValid) return -1;
+
+    id connectedIDs = ((TPR_ObjectGetterIMP)
+        method_getImplementation(listMethod))(server, listSel);
+    if (!connectedIDs) return -1;
+
+    SEL containsSel = sel_registerName("containsObject:");
+    Method containsMethod = class_getInstanceMethod(object_getClass(connectedIDs),
+                                                     containsSel);
+    if (!containsMethod || method_getNumberOfArguments(containsMethod) != 3)
+        return -1;
+
+    char *containsReturn = method_copyReturnType(containsMethod);
+    bool containsValid = containsReturn &&
+        (containsReturn[0] == 'C' || containsReturn[0] == 'c' ||
+         containsReturn[0] == 'B');
+    free(containsReturn);
+    if (!containsValid) return -1;
+
+    return ((TPR_BoolArgIMP)method_getImplementation(containsMethod))(
+        connectedIDs, containsSel, clientID
+    ) ? 1 : 0;
+}
+
+static void TPR_CommitTeleportAfterDisconnect(id server, SEL selector,
+                                              id requestObject);
+
+static void TPR_WaitForDisconnect(id server, SEL selector, id requestObject) {
+    (void)selector;
+    id pool = TPR_CreatePool();
+    TPR_ReconnectRequest *request = TPR_GetReconnectRequest(requestObject);
+    if (!request) {
+        fprintf(stderr, "[Teleportation] Invalid pending reconnect request.\n");
+        TPR_ReleaseReconnectRequest(requestObject);
+        TPR_DrainPool(pool);
+        return;
+    }
+
+    if (!request->kickIssued) {
+        fprintf(stderr,
+                "[Teleportation] Disconnect was not issued; cancelling pending teleport.\n");
+        TPR_ReleaseReconnectRequest(requestObject);
+        TPR_DrainPool(pool);
+        return;
+    }
+
+    id clientID = TPR_String(request->playerUUID);
+    int connectionState = TPR_GetConnectionState(server, clientID);
+    if (connectionState < 0) {
+        fprintf(stderr,
+                "[Teleportation] Cannot verify connection state; refusing to write LMDB while disconnect status is unknown.\n");
+        TPR_ReleaseReconnectRequest(requestObject);
+        TPR_DrainPool(pool);
+        return;
+    }
+    if (connectionState == 1) {
+        request->attempts++;
+        if (request->attempts >= 150) {
+            fprintf(stderr,
+                    "[Teleportation] %s still connected after 15 seconds; aborting.\n",
+                    request->playerName);
+            TPR_ReleaseReconnectRequest(requestObject);
+            TPR_DrainPool(pool);
+            return;
+        }
+        if (!TPR_ScheduleSelector(server, "tpmod_waitForReconnectDisconnect:",
+                                  (IMP)TPR_WaitForDisconnect,
+                                  requestObject, 0.1)) {
+            fprintf(stderr, "[Teleportation] Disconnect poll reschedule failed.\n");
+            TPR_ReleaseReconnectRequest(requestObject);
+        }
+        TPR_DrainPool(pool);
+        return;
+    }
+
+    fprintf(stderr,
+            "[Teleportation] Confirmed %s disconnected; waiting 250ms for server cleanup.\n",
+            request->playerName);
+    if (!TPR_ScheduleSelector(server, "tpmod_commitReconnectTeleport:",
+                              (IMP)TPR_CommitTeleportAfterDisconnect,
+                              requestObject, 0.25)) {
+        fprintf(stderr, "[Teleportation] Could not schedule LMDB write.\n");
+        TPR_ReleaseReconnectRequest(requestObject);
+    }
+    TPR_DrainPool(pool);
+}
+
+static void TPR_CommitTeleportAfterDisconnect(id server, SEL selector,
+                                              id requestObject) {
+    (void)selector;
+    id pool = TPR_CreatePool();
+    TPR_ReconnectRequest *request = TPR_GetReconnectRequest(requestObject);
+    if (!request) {
+        fprintf(stderr, "[Teleportation] Invalid pending request in LMDB callback.\n");
+        TPR_ReleaseReconnectRequest(requestObject);
+        TPR_DrainPool(pool);
+        return;
+    }
+
+    id clientID = TPR_String(request->playerUUID);
+    int connectionState = TPR_GetConnectionState(server, clientID);
+    if (connectionState != 0) {
+        fprintf(stderr,
+                "[Teleportation] Connection state is %s before LMDB write; refusing to race a live/unknown session.\n",
+                connectionState > 0 ? "connected" : "unknown");
+        TPR_ReleaseReconnectRequest(requestObject);
+        TPR_DrainPool(pool);
+        return;
+    }
+
+    int result = TPR_UpdateBlockheadRecordInLMDB(TPR_GetWorld(server), request);
+    if (result == 2) {
+        request->dbAttempts++;
+        if (request->dbAttempts < 200 &&
+            TPR_ScheduleSelector(server, "tpmod_commitReconnectTeleport:",
+                                 (IMP)TPR_CommitTeleportAfterDisconnect,
+                                 requestObject, 0.1)) {
+            TPR_DrainPool(pool);
+            return;
+        }
+        fprintf(stderr,
+                "[Teleportation] Database bulk transaction did not clear; aborting.\n");
+    } else if (result == 1) {
+        fprintf(stderr,
+                "[Teleportation] Teleport saved for %s at (%d,%d). Reconnect now.\n",
+                request->playerName, request->x, request->y);
+        char message[220];
+        snprintf(message, sizeof(message),
+                 "[Teleport] Teleport saved for %s at (%d,%d). Reconnect now.",
+                 request->playerName, request->x, request->y);
+        TPR_SendMessage(server, message);
+    } else {
+        fprintf(stderr,
+                "[Teleportation] LMDB update failed for %s; see diagnostic above.\n",
+                request->playerName);
+    }
+
+    TPR_ReleaseReconnectRequest(requestObject);
+    TPR_DrainPool(pool);
+}
+
+static bool TPR_DisconnectForReconnect(id server, id clientID) {
+    if (!server || !clientID) return false;
+
+    SEL sel = sel_registerName("delayedDisconnectPlayerDueToKickWithID:");
+    Method method = class_getInstanceMethod(object_getClass(server), sel);
+    if (!method) {
+        fprintf(stderr,
+                "[Teleportation] Native delayed-disconnect selector unavailable.\n");
+        return false;
+    }
+
+    const char *encoding = method_getTypeEncoding(method);
+    char *returnType = method_copyReturnType(method);
+    char *clientType = method_copyArgumentType(method, 2);
+    bool valid = method_getNumberOfArguments(method) == 3 &&
+                 returnType && returnType[0] == 'v' &&
+                 clientType && clientType[0] == '@';
+    free(returnType);
+    free(clientType);
+    if (!valid) {
+        fprintf(stderr, "[Teleportation] Unexpected native kick signature: %s.\n",
+                encoding ? encoding : "unknown");
+        return false;
+    }
+
+    ((TPR_VoidObjectIMP)method_getImplementation(method))(server, sel, clientID);
+    fprintf(stderr, "[Teleportation] Native kick issued immediately for %s.\n",
+            TPR_UTF8(clientID) ? TPR_UTF8(clientID) : "unknown");
+    return true;
+}
+
+
+/* Five-second warning, followed by disconnect and post-cleanup LMDB commit. */
+static void TPR_BeginDelayedDisconnect(id server, SEL selector, id requestObject) {
+    (void)selector;
+    id pool = TPR_CreatePool();
+    TPR_ReconnectRequest *request = TPR_GetReconnectRequest(requestObject);
+    if (!request) {
+        fprintf(stderr, "[Teleportation] Invalid delayed teleport request.\n");
+        TPR_ReleaseReconnectRequest(requestObject);
+        TPR_DrainPool(pool);
+        return;
+    }
+
+    id clientID = TPR_String(request->playerUUID);
+    int connectionState = TPR_GetConnectionState(server, clientID);
+    if (connectionState != 1) {
+        fprintf(stderr,
+                "[Teleportation] %s is no longer connected after the 5-second delay; cancelling.\n",
+                request->playerName);
+        TPR_ReleaseReconnectRequest(requestObject);
+        TPR_DrainPool(pool);
+        return;
+    }
+
+    if (!TPR_ScheduleSelector(server, "tpmod_waitForReconnectDisconnect:",
+                               (IMP)TPR_WaitForDisconnect, requestObject, 0.1)) {
+        fprintf(stderr,
+                "[Teleportation] Could not schedule disconnect polling; player was not kicked.\n");
+        TPR_ReleaseReconnectRequest(requestObject);
+        TPR_DrainPool(pool);
+        return;
+    }
+
+    if (!TPR_DisconnectForReconnect(server, clientID)) {
+        fprintf(stderr, "[Teleportation] Native disconnect failed for %s.\n",
+                request->playerName);
+        request->kickIssued = 0;
+        TPR_DrainPool(pool);
+        return;
+    }
+
+    request->kickIssued = 1;
+    fprintf(stderr,
+            "[Teleportation] Disconnect issued for %s; waiting for cleanup before LMDB update.\n",
+            request->playerName);
+    TPR_DrainPool(pool);
+}
+
+static bool TPR_QueuePersistedTeleport(id server, id clientID,
+                                       const char *playerName,
+                                       uint64_t blockheadID,
+                                       int32_t x, int32_t y) {
+    const char *rawUUID = TPR_UTF8(clientID);
+    if (!server || !clientID || !rawUUID || !blockheadID) return false;
+    char uuid[65];
+    if (!TPR_NormalisePlayerUUID(rawUUID, uuid, sizeof(uuid))) {
+        fprintf(stderr, "[Teleportation] Invalid player UUID: %s.\n", rawUUID);
+        return false;
+    }
+
+    id requestObject = TPR_CreateReconnectRequest(uuid, playerName, blockheadID, x, y);
+    if (!requestObject) {
+        fprintf(stderr, "[Teleportation] Could not allocate teleport request.\n");
+        return false;
+    }
+
+    if (!TPR_ScheduleSelector(server, "tpmod_beginReconnectTeleport:",
+                              (IMP)TPR_BeginDelayedDisconnect, requestObject, 5.0)) {
+        fprintf(stderr,
+                "[Teleportation] Could not schedule the 5-second teleport delay.\n");
+        TPR_ReleaseReconnectRequest(requestObject);
+        return false;
+    }
+
+    char message[280];
+    snprintf(message, sizeof(message),
+             "[Teleport] %s will be teleported to (%d, %d) in 5 seconds. You will be disconnected; rejoin to arrive there.",
+             playerName && *playerName ? playerName : "Player", (int)x, (int)y);
+    TPR_SendMessage(server, message);
+    fprintf(stderr,
+            "[Teleportation] Queued player=%s uuid=%s blockheadID=%llu destination=(%d,%d); disconnect in 5 seconds.\n",
+            playerName && *playerName ? playerName : "Player",
+            uuid, (unsigned long long)blockheadID, (int)x, (int)y);
+    return true;
 }
 
 static bool TP_QueueTeleport(id server, id world, id target,
                              uint64_t destination, const char *playerName) {
-    if (!server || !world || !target) return false;
-
-    id targetClientID = TP_ObjectIvar(target, "clientID");
-    if (!targetClientID) return false;
-
-    TP_PendingTeleport *pending = calloc(1, sizeof(*pending));
-    if (!pending) return false;
-
-    pending->server = server;
-    pending->world = world;
-    pending->target = target;
-    pending->targetClientID = targetClientID;
-    pending->destination = destination;
-    snprintf(pending->playerName, sizeof(pending->playerName), "%s",
-             playerName && *playerName ? playerName : "Player");
-
-    TP_Retain(pending->server);
-    TP_Retain(pending->world);
-    TP_Retain(pending->target);
-    TP_Retain(pending->targetClientID);
-
-    pthread_t thread;
-    if (pthread_create(&thread, NULL, TP_RunPendingTeleport, pending) != 0) {
-        TP_Release(pending->targetClientID);
-        TP_Release(pending->target);
-        TP_Release(pending->world);
-        TP_Release(pending->server);
-        free(pending);
+    (void)world;
+    if (!server || !target) return false;
+    id clientID = TP_ObjectIvar(target, "clientID");
+    uint64_t blockheadID = 0;
+    if (!clientID || !TPR_ReadUInt64Ivar(target, "uniqueID", &blockheadID) ||
+        blockheadID == 0) {
+        TP_SendMessage(server,
+            "[Teleport] Could not capture the target player's persistent identity. No disconnect was issued.");
+        fprintf(stderr,
+                "[Teleportation] Missing clientID or uniqueID for teleport target.\n");
         return false;
     }
-    pthread_detach(thread);
 
-    char message[256];
-    snprintf(message, sizeof(message),
-             "[Teleport] %s will be teleported in 5 seconds and disconnected. Rejoin to appear at the destination.",
-             pending->playerName);
-    TP_SendMessage(server, message);
+    int32_t x = 0, y = 0;
+    TP_UnpackPosition(destination, &x, &y);
+    if (!TPR_QueuePersistedTeleport(server, clientID, playerName, blockheadID, x, y)) {
+        TP_SendMessage(server,
+            "[Teleport] Could not queue the teleport. No disconnect was issued.");
+        return false;
+    }
     return true;
 }
+
 
 static TP_GetSavedCoordsIMP TP_GetCoordinatesAPI(void) {
     return (TP_GetSavedCoordsIMP)dlsym(RTLD_DEFAULT, "BH_Coordinates_GetLast");
@@ -457,31 +2006,6 @@ static bool TP_GetSavedCoordinates(const char *playerName, uint64_t *position,
 }
 
 
-static bool TP_IsReconnectTestCommand(const char *raw) {
-    if (!raw || strncasecmp(raw, "/tp", 3) != 0 ||
-        (raw[3] != '\0' && !isspace((unsigned char)raw[3]))) return false;
-
-    const char *cursor = raw + 3;
-    while (*cursor && isspace((unsigned char)*cursor)) cursor++;
-
-    char token[32];
-    size_t length = 0;
-    while (cursor[length] && !isspace((unsigned char)cursor[length])) {
-        if (length + 1 >= sizeof(token)) return false;
-        token[length] = cursor[length];
-        length++;
-    }
-    token[length] = '\0';
-
-    if (!length) return false;
-    cursor += length;
-    while (*cursor && isspace((unsigned char)*cursor)) cursor++;
-    if (*cursor != '\0') return false;
-
-    return strcasecmp(token, "noReconnect") == 0 ||
-           strcasecmp(token, "reconnect") == 0;
-}
-
 static void TP_ShowUsage(id server) {
     TP_SendMessage(server, "[Teleport] /tp PlayerName | /tp p1 p2 (mod/admin) | /tp spawn | /tp coords | /tp PlayerName coords (mod/admin)");
 }
@@ -491,17 +2015,6 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
     if (!raw || strncasecmp(raw, "/tp", 3) != 0 ||
         (raw[3] != '\0' && !isspace((unsigned char)raw[3]))) {
         if (TP_RealCommand) TP_RealCommand(self, command, commandString, clientID);
-        return;
-    }
-
-    /*
-     * These two exact subcommands belong to the separate reconnect-test mod.
-     * Forward them through the hook chain regardless of module load order.
-     */
-    if (TP_IsReconnectTestCommand(raw)) {
-        fprintf(stderr, "[Teleportation] Forwarding test command to TP reconnect test: %s\\n", raw);
-        if (TP_RealCommand) TP_RealCommand(self, command, commandString, clientID);
-        else fprintf(stderr, "[Teleportation] No previous command hook to receive test command.\\n");
         return;
     }
 
@@ -655,6 +2168,7 @@ static void *TP_Install(void *unused) {
     Method chatMethod = class_getInstanceMethod(serverClass,
         sel_registerName("sendChatMessage:displayNotification:sendToClients:"));
     if (chatMethod) TP_RealChat = (TP_ChatIMP)method_getImplementation(chatMethod);
+    TPR_RealChat = (TPR_ChatIMP)TP_RealChat;
 
     if (TP_GetCoordinatesAPI()) {
         printf("[Teleportation] Coordinates integration detected.\n");
