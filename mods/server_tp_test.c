@@ -306,6 +306,36 @@ static id STP_FindServerClient(id dynamicWorld, id clientID) {
         }
     }
 
+    /*
+     * NSDictionary/NSSet-like collections may not provide objectAtIndex:.
+     * Fall back to their objectEnumerator so the lookup also works if the
+     * server stores the peers in a keyed collection.
+     */
+    SEL enumeratorSel = sel_registerName("objectEnumerator");
+    Method enumeratorMethod = class_getInstanceMethod(
+        object_getClass(clients), enumeratorSel
+    );
+    if (enumeratorMethod && method_getNumberOfArguments(enumeratorMethod) == 2) {
+        id enumerator = ((STP_ObjectGetterIMP)method_getImplementation(enumeratorMethod))(
+            clients, enumeratorSel
+        );
+        SEL nextSel = sel_registerName("nextObject");
+        Method nextMethod = enumerator
+            ? class_getInstanceMethod(object_getClass(enumerator), nextSel)
+            : NULL;
+        if (nextMethod && method_getNumberOfArguments(nextMethod) == 2) {
+            for (unsigned long i = 0; i < 4096; i++) {
+                id candidate = ((STP_ObjectGetterIMP)method_getImplementation(nextMethod))(
+                    enumerator, nextSel
+                );
+                if (!candidate) break;
+                if (STP_StringEquals(STP_GetServerClientID(candidate), clientID)) {
+                    return candidate;
+                }
+            }
+        }
+    }
+
     fprintf(stderr,
             "[ServerTPTest] No ServerClient matched player ID %s in %s.\n",
             STP_UTF8(clientID) ? STP_UTF8(clientID) : "(unknown)",
@@ -316,17 +346,17 @@ static id STP_FindServerClient(id dynamicWorld, id clientID) {
 static int STP_SendAuthoritativeBlockheadUpdate(
     id dynamicWorld, id blockhead, id clientID
 ) {
-    if (!dynamicWorld || !blockhead || !clientID) return false;
+    if (!dynamicWorld || !blockhead || !clientID) return -1;
 
     id serverClient = STP_FindServerClient(dynamicWorld, clientID);
-    if (!serverClient) return false;
+    if (!serverClient) return -1;
 
     SEL updateSel = sel_registerName("updateNetDataForClient:");
     Method updateMethod = class_getInstanceMethod(object_getClass(blockhead), updateSel);
     if (!updateMethod || method_getNumberOfArguments(updateMethod) != 3) {
         fprintf(stderr,
                 "[ServerTPTest] Blockhead.updateNetDataForClient: unavailable.\n");
-        return false;
+        return -1;
     }
 
     char *updateReturnType = method_copyReturnType(updateMethod);
@@ -338,7 +368,7 @@ static int STP_SendAuthoritativeBlockheadUpdate(
     if (!updateValid) {
         fprintf(stderr,
                 "[ServerTPTest] Unexpected updateNetDataForClient: signature.\n");
-        return false;
+        return -1;
     }
 
     id data = ((STP_UpdateNetDataIMP)method_getImplementation(updateMethod))(
@@ -347,14 +377,14 @@ static int STP_SendAuthoritativeBlockheadUpdate(
     if (!data) {
         fprintf(stderr,
                 "[ServerTPTest] Blockhead.updateNetDataForClient: returned nil.\n");
-        return false;
+        return -1;
     }
 
     SEL typeSel = sel_registerName("objectType");
     Method typeMethod = class_getInstanceMethod(object_getClass(blockhead), typeSel);
     if (!typeMethod || method_getNumberOfArguments(typeMethod) != 2) {
         fprintf(stderr, "[ServerTPTest] DynamicObject.objectType unavailable.\n");
-        return false;
+        return -1;
     }
 
     char *typeReturnType = method_copyReturnType(typeMethod);
@@ -367,7 +397,7 @@ static int STP_SendAuthoritativeBlockheadUpdate(
     if (!typeValid) {
         fprintf(stderr,
                 "[ServerTPTest] Unexpected objectType getter return type.\n");
-        return false;
+        return -1;
     }
 
     int objectType = ((STP_ObjectTypeIMP)method_getImplementation(typeMethod))(
@@ -376,7 +406,7 @@ static int STP_SendAuthoritativeBlockheadUpdate(
     if (objectType < 0 || objectType > UINT8_MAX) {
         fprintf(stderr, "[ServerTPTest] Invalid Blockhead object type: %d.\n",
                 objectType);
-        return false;
+        return -1;
     }
 
     SEL queueSel = sel_registerName("addUpdateObjectDataToSend:ofType:reliable:");
@@ -384,7 +414,7 @@ static int STP_SendAuthoritativeBlockheadUpdate(
     if (!queueMethod || method_getNumberOfArguments(queueMethod) != 5) {
         fprintf(stderr,
                 "[ServerTPTest] ServerClient update queue method unavailable.\n");
-        return false;
+        return -1;
     }
 
     char *queueReturnType = method_copyReturnType(queueMethod);
@@ -408,7 +438,7 @@ static int STP_SendAuthoritativeBlockheadUpdate(
     if (!queueValid) {
         fprintf(stderr,
                 "[ServerTPTest] Unexpected ServerClient update queue signature.\n");
-        return false;
+        return -1;
     }
 
     ((STP_AddObjectUpdateIMP)method_getImplementation(queueMethod))(
@@ -429,7 +459,7 @@ static int STP_SendAuthoritativeBlockheadUpdate(
     if (!sendValid) {
         fprintf(stderr,
                 "[ServerTPTest] Unexpected ServerClient.sendAllObjectData signature.\n");
-        return false;
+        return -1;
     }
 
     ((STP_SendAllObjectDataIMP)method_getImplementation(sendMethod))(
