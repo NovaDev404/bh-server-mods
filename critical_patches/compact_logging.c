@@ -184,6 +184,7 @@ static bool Compact_NormaliseMessage(const char *input,
                         size_t idLength = strlen(idStart);
                         Compact_TrimSpan(&idStart, &idLength);
                         size_t worldLength = (size_t)(worldEnd - worldStart);
+                        Compact_SetCurrentWorldName(worldStart, worldLength);
                         char *rewritten = Compact_CopyFormatted(
                             "world", worldStart, worldLength, port,
                             idStart, idLength, NULL, 0);
@@ -260,7 +261,7 @@ static bool Compact_NormaliseMessage(const char *input,
     }
 
     if (strcmp(input, "World load complete.") == 0) {
-        *output = strdup("World loaded.");
+        *output = Compact_CreateWorldLoadedMessage();
         *level = "INFO";
         return *output != NULL;
     }
@@ -298,6 +299,43 @@ static bool Compact_NormaliseMessage(const char *input,
     memcpy(*output, input, length);
     (*output)[length] = '\0';
     return true;
+}
+
+
+
+#define COMPACT_WORLD_NAME_MAX 512U
+
+static pthread_mutex_t Compact_StateMutex = PTHREAD_MUTEX_INITIALIZER;
+static char Compact_CurrentWorldName[COMPACT_WORLD_NAME_MAX] = {0};
+
+static void Compact_SetCurrentWorldName(const char *name, size_t length) {
+    pthread_mutex_lock(&Compact_StateMutex);
+    if (name && length > 0 && length < sizeof(Compact_CurrentWorldName)) {
+        memcpy(Compact_CurrentWorldName, name, length);
+        Compact_CurrentWorldName[length] = '\0';
+    } else {
+        Compact_CurrentWorldName[0] = '\0';
+    }
+    pthread_mutex_unlock(&Compact_StateMutex);
+}
+
+static char *Compact_CreateWorldLoadedMessage(void) {
+    char worldName[COMPACT_WORLD_NAME_MAX];
+    pthread_mutex_lock(&Compact_StateMutex);
+    memcpy(worldName, Compact_CurrentWorldName, sizeof(worldName));
+    worldName[sizeof(worldName) - 1U] = '\0';
+    pthread_mutex_unlock(&Compact_StateMutex);
+
+    size_t capacity = strlen(worldName) + 64U;
+    char *message = malloc(capacity);
+    if (!message) return NULL;
+
+    if (worldName[0]) {
+        snprintf(message, capacity, "World loaded: \"%s\"", worldName);
+    } else {
+        snprintf(message, capacity, "World loaded.");
+    }
+    return message;
 }
 
 
