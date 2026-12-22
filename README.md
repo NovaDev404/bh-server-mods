@@ -55,7 +55,7 @@ The installer automatically:
   └── mods/
   ```
 
-Critical patches are always loaded. The Chat Command Bridge dispatches in-game slash commands exactly once through the existing server command-hook chain, preserving the connected player's ID and preventing duplicate execution by the original chat path. Optional mods can be selected individually at startup.
+Critical patches are always loaded. In-game slash commands use the server's native `BHServer` command path. The former Chat Command Bridge is retired because it introduced a second dispatch for each player command. Optional mods can be selected individually at startup.
 
 ## Create and start a world
 
