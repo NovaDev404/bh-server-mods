@@ -55,6 +55,54 @@ typedef void (*STP_PerformAfterDelayIMP)(id, SEL, SEL, id, double);
 static STP_CommandIMP STP_RealCommand = NULL;
 static STP_ChatIMP STP_RealChat = NULL;
 
+/*
+ * A command can pass through more than one wrapper in the native hook chain.
+ * Keep a tiny process-local debounce so one player command is acted on once.
+ * The lock also protects against callbacks arriving on different threads.
+ */
+static pthread_mutex_t STP_DispatchMutex = PTHREAD_MUTEX_INITIALIZER;
+static char STP_LastCommand[513];
+static char STP_LastClientID[129];
+static uint64_t STP_LastDispatchNS = 0;
+
+static uint64_t STP_MonotonicNS(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) +
+           (uint64_t)ts.tv_nsec;
+}
+
+static bool STP_IsDuplicateDispatch(const char *command, id clientID) {
+    if (!command || !clientID) return false;
+    const char *clientText = STP_UTF8(clientID);
+    if (!clientText || strnlen(command, sizeof(STP_LastCommand)) >=
+                       sizeof(STP_LastCommand) ||
+        strnlen(clientText, sizeof(STP_LastClientID)) >=
+                       sizeof(STP_LastClientID)) return false;
+
+    uint64_t now = STP_MonotonicNS();
+    bool duplicate = false;
+    pthread_mutex_lock(&STP_DispatchMutex);
+    if (now && STP_LastDispatchNS && now >= STP_LastDispatchNS &&
+        now - STP_LastDispatchNS <= UINT64_C(500000000) &&
+        strcmp(STP_LastCommand, command) == 0 &&
+        strcmp(STP_LastClientID, clientText) == 0) {
+        duplicate = true;
+    } else {
+        snprintf(STP_LastCommand, sizeof(STP_LastCommand), "%s", command);
+        snprintf(STP_LastClientID, sizeof(STP_LastClientID), "%s", clientText);
+        STP_LastDispatchNS = now;
+    }
+    pthread_mutex_unlock(&STP_DispatchMutex);
+
+    if (duplicate) {
+        fprintf(stderr,
+                "[ServerTPTest] Ignored duplicate command dispatch: %s from %s\n",
+                command, clientText);
+    }
+    return duplicate;
+}
+
 static id STP_CreatePool(void) {
     Class poolClass = objc_getClass("NSAutoreleasePool");
     if (!poolClass) return nil;
@@ -779,6 +827,7 @@ static void STP_HandleCommand(id self, SEL selector,
         return;
     }
 
+    if (STP_IsDuplicateDispatch(raw, clientID)) return;
     STP_HandleTestCommand(self, clientID);
 }
 
