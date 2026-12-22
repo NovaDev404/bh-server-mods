@@ -207,10 +207,19 @@ static bool Compact_NormaliseMessage(const char *input,
             const char *modeStart = space + 12U;
             size_t sizeLength = (size_t)(space - sizeStart);
             size_t modeLength = strcspn(modeStart, " \t\r\n");
+            const char *modeValue = modeStart;
+            size_t modeValueLength = modeLength;
+            if (modeLength == 1U && modeStart[0] == '0') {
+                modeValue = "false";
+                modeValueLength = 5U;
+            } else if (modeLength == 1U && modeStart[0] == '1') {
+                modeValue = "true";
+                modeValueLength = 4U;
+            }
             if (sizeLength && modeLength) {
                 char *rewritten = Compact_CopyFormatted(
                     "settings", sizeStart, sizeLength, 0,
-                    modeStart, modeLength, NULL, 0);
+                    modeValue, modeValueLength, NULL, 0);
                 if (rewritten) {
                     *output = rewritten;
                     *level = "INFO";
