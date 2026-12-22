@@ -21,6 +21,7 @@
 #include <strings.h>
 #include <limits.h>
 #include <unistd.h>
+#include <time.h>
 #include <pthread.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
