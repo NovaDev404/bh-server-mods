@@ -101,7 +101,7 @@ Patches are native C-based runtime modules stored in `patches/` and loaded as `.
 
 - **`compact_logging`:** Formats GNUstep `NSLog` output as `HH:MM:SS.mmm [PID] INFO  message`, removes redundant process labels, and retains distinct thread IDs. Recognised world-load and player-connect messages are rewritten into consistent key/value-style events. Other messages are preserved with heuristic `INFO`, `WARN`, or `ERROR` classification. Set `BH_LOG_FULL_DATE=1` to keep the date.
 
-The formatter preserves GNUstep output routing and passes unrecognised log prefixes through unchanged. It affects `NSLog` output, not direct `printf()` or `fprintf()` calls; patch-specific startup messages therefore retain their existing prefixes.
+The formatter preserves GNUstep output routing, passes unrecognised log prefixes through unchanged, and terminates each rewritten message with exactly one newline. It affects `NSLog` output, not direct `printf()` or `fprintf()` calls; patch-specific startup messages therefore retain their existing prefixes. Severity labels are coloured automatically on a terminal (`INFO` cyan, `WARN` yellow, `ERROR` red, `DEBUG` grey). Set `BH_LOG_COLOR=always` or `BH_LOG_COLOR=never` to override detection. The server manager enables colours in its live console while stripping ANSI codes from the saved log file.
 
 These critical patches cannot be disabled.
 
