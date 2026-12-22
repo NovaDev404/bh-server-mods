@@ -701,24 +701,6 @@ static bool TPT_DisconnectForReconnect(id server, id clientID) {
     return true;
 }
 
-/*
- * performSelector:withObject:afterDelay: schedules this callback on the
- * current thread's run loop. Commands arrive on the server thread, so the
- * eventual disconnect stays on the thread allowed to perform network sends.
- */
-static void TPT_DisconnectAfterDelay(id server, SEL selector, id clientID) {
-    (void)selector;
-    fprintf(stderr,
-            "[TPReconnectTest] Five-second timer fired; disconnecting on the server thread.\n");
-
-    if (!TPT_DisconnectForReconnect(server, clientID)) {
-        TPT_SendMessage(server,
-            "[TP Test] Delayed native disconnect failed; teleport was saved but you remain connected.");
-        fprintf(stderr,
-                "[TPReconnectTest] Delayed native disconnect method unavailable.\n");
-    }
-}
-
 static bool TPT_QueueReconnect(id server, id clientID,
                                const char *playerName) {
     if (!server || !clientID) return false;
