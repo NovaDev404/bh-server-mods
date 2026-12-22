@@ -117,11 +117,11 @@ These critical patches cannot be disabled.
 | `place_banned_blocks` | Allows admins to place normally restricted blocks. |
 | `spawn_any_tree` | Adds custom tree-generation utilities. |
 | `coordinates` | Adds `/coords` to print and save your current tile coordinates. |
-| `teleportation` | Adds `/tp PlayerName`, `/tp p1 p2` (mod/admin), `/tp spawn`, and `/tp coords`; every teleport is saved to `world_db` after a five-second warning and disconnect, so the player rejoins at the destination. |
+| `teleportation` | Adds `/tp X Y`, `/tp PlayerName X Y` (mod/admin), `/tp PlayerName`, `/tp p1 p2` (mod/admin), `/tp spawn`, and `/tp coords`; every teleport is saved to `world_db` after a five-second warning and disconnect, so the player rejoins at the destination. |
 | `server_tp_test` | Standalone debugging mod: `/tp test` uses the server-native teleport method to move the command sender 10 tiles right and 5 tiles up, without disconnecting. Load this instead of `teleportation` while testing. |
 | `freight_car_patch` / `portal_chest_patch` | Fixes or modifies item behaviour to prevent crashes or exploits. |
 
-When Coordinates and Teleportation are loaded, `/coords` prints and stores your latest location. `/tp coords` returns you to your own saved location, while `/tp PlayerName coords` (mod/admin) sends that player to theirs. All teleport destinations are written to the persistent `world_db` player record after the five-second warning, disconnect, and server cleanup. The affected player must rejoin to appear at the destination.
+Use `/tp X Y` to teleport yourself to explicit tile coordinates. Moderators and admins can use `/tp PlayerName X Y` to send another player to coordinates. Both forms use the same five-second warning, disconnect, and persistent `world_db` update; the affected player must rejoin to arrive at the destination. The existing `/tp PlayerName`, `/tp p1 p2`, and `/tp spawn` forms remain available. When Coordinates and Teleportation are loaded, `/coords` prints and stores your latest location; `/tp coords` returns you to your own saved location, while `/tp PlayerName coords` (mod/admin) sends that player to theirs.
 
 ## Server management
 
