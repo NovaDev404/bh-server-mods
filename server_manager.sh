@@ -193,6 +193,7 @@ start_server() {
     local PATCH_LIST=""
     local HAS_WORLD_MODE_PATCH=false
     local HAS_WORLD_SIZE_PATCH=false
+    local HAS_PLAYER_LIMIT_PATCH=false
     
     if [ -d "$PATCHES_DIR" ]; then
         print_status "Scanning '$PATCHES_DIR' for security patches..."
@@ -229,6 +230,9 @@ start_server() {
                     PATCH_LIST="$PATCH_LIST:$PWD/$patch_path"
                 fi
                 print_success "Enabled: $optional_name"
+                if [[ "$optional_name" == "player_limit_patch.so" ]]; then
+                    HAS_PLAYER_LIMIT_PATCH=true
+                fi
             else
                 print_status "Skipped: $optional_name"
             fi
@@ -273,6 +277,7 @@ start_server() {
     # --- CONFIGURACION DE PARCHES DETECTADOS (AL FINAL) ---
     local BH_MODE_VAR=""
     local WORLD_SIZE_VARS=""
+    local PLAYER_LIMIT_VARS=""
 
     # Configurar World Mode si existe el parche
     if [ "$HAS_WORLD_MODE_PATCH" = true ]; then
@@ -337,6 +342,22 @@ start_server() {
     fi
     # ==========================================================================
 
+    # Configure the optional player-limit patch.
+    if [ "$HAS_PLAYER_LIMIT_PATCH" = true ]; then
+        echo -e "\n${CYAN}>>> CONFIGURING PLAYER LIMIT (player_limit_patch.so)${NC}"
+        echo -e "Choose a maximum between 1 and 127. The default is 127."
+        echo -n "Maximum players [127]: "
+        read player_limit < /dev/tty
+        player_limit=${player_limit:-127}
+
+        if [[ "$player_limit" =~ ^[0-9]{1,3}$ ]] && (( 10#$player_limit >= 1 && 10#$player_limit <= 127 )); then
+            PLAYER_LIMIT_VARS="export BH_MAX_PLAYERS='$((10#$player_limit))'"
+        else
+            print_warning "Invalid player limit. Using the default of 127."
+            PLAYER_LIMIT_VARS="export BH_MAX_PLAYERS='127'"
+        fi
+    fi
+
     local start_script=$(mktemp)
     cat > "$start_script" << EOF
 #!/bin/bash
@@ -344,6 +365,7 @@ cd '$PWD'
 export LD_LIBRARY_PATH="$LD_LIBRARY_PATH"
 $BH_MODE_VAR
 $WORLD_SIZE_VARS
+$PLAYER_LIMIT_VARS
 while true; do
     echo "[\$(date '+%Y-%m-%d %H:%M:%S')] Starting server..."
     LD_PRELOAD='$PRELOAD_STR' ./blockheads_server171 -o '$world_id' -p $port 2>&1 | tee -a '$log_file'
