@@ -1410,6 +1410,42 @@ static void TPT_ReleaseReconnectRequest(id object) {
     if (imp) ((TPT_DrainIMP)imp)(object, sel);
 }
 
+/* -1 means the connection state cannot be checked; 0 disconnected; 1 connected. */
+static int TPT_GetConnectionState(id server, id clientID) {
+    if (!server || !clientID) return -1;
+
+    SEL listSel = sel_registerName("connectedClientIDs");
+    Method listMethod = class_getInstanceMethod(object_getClass(server), listSel);
+    if (!listMethod || method_getNumberOfArguments(listMethod) != 2)
+        return -1;
+
+    char *returnType = method_copyReturnType(listMethod);
+    bool listValid = returnType && returnType[0] == '@';
+    free(returnType);
+    if (!listValid) return -1;
+
+    id connectedIDs = ((TPT_ObjectGetterIMP)
+        method_getImplementation(listMethod))(server, listSel);
+    if (!connectedIDs) return -1;
+
+    SEL containsSel = sel_registerName("containsObject:");
+    Method containsMethod = class_getInstanceMethod(object_getClass(connectedIDs),
+                                                     containsSel);
+    if (!containsMethod || method_getNumberOfArguments(containsMethod) != 3)
+        return -1;
+
+    char *containsReturn = method_copyReturnType(containsMethod);
+    bool containsValid = containsReturn &&
+        (containsReturn[0] == 'C' || containsReturn[0] == 'c' ||
+         containsReturn[0] == 'B');
+    free(containsReturn);
+    if (!containsValid) return -1;
+
+    return ((TPT_BoolArgIMP)method_getImplementation(containsMethod))(
+        connectedIDs, containsSel, clientID
+    ) ? 1 : 0;
+}
+
 static void TPT_CommitTeleportAfterDisconnect(id server, SEL selector,
                                               id requestObject);
 
@@ -1425,7 +1461,15 @@ static void TPT_WaitForDisconnect(id server, SEL selector, id requestObject) {
     }
 
     id clientID = TPT_String(request->playerUUID);
-    if (TPT_IsConnected(server, clientID)) {
+    int connectionState = TPT_GetConnectionState(server, clientID);
+    if (connectionState < 0) {
+        fprintf(stderr,
+                "[TPReconnectTest] Cannot verify connection state; refusing to write LMDB while disconnect status is unknown.\n");
+        TPT_ReleaseReconnectRequest(requestObject);
+        TPT_DrainPool(pool);
+        return;
+    }
+    if (connectionState == 1) {
         request->attempts++;
         if (request->attempts >= 150) {
             fprintf(stderr,
@@ -1470,9 +1514,11 @@ static void TPT_CommitTeleportAfterDisconnect(id server, SEL selector,
     }
 
     id clientID = TPT_String(request->playerUUID);
-    if (TPT_IsConnected(server, clientID)) {
+    int connectionState = TPT_GetConnectionState(server, clientID);
+    if (connectionState != 0) {
         fprintf(stderr,
-                "[TPReconnectTest] Player reconnected before LMDB write; refusing to race live session.\n");
+                "[TPReconnectTest] Connection state is %s before LMDB write; refusing to race a live/unknown session.\n",
+                connectionState > 0 ? "connected" : "unknown");
         TPT_ReleaseReconnectRequest(requestObject);
         TPT_DrainPool(pool);
         return;
