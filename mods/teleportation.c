@@ -2,13 +2,16 @@
  * Teleportation mod
  *
  * Commands:
- *   /tp PlayerName       Move yourself to PlayerName.
- *   /tp X Y              Move yourself to tile coordinates X, Y.
- *   /tp PlayerName X Y   (mod/admin) Move PlayerName to tile coordinates.
- *   /tp p1 p2            (mod/admin) Move p1 to p2.
- *   /tp spawn            Move yourself to the world's starting portal.
- *   /tp coords            Move yourself to your last /coords location.
- *   /tp PlayerName coords (mod/admin) Move PlayerName to their last /coords location.
+ *   /tp BlockheadName X Y                  Teleport a named Blockhead to tile coordinates.
+ *   /tp BlockheadName spawn|coords|Other   Teleport it to spawn, saved coords, or another Blockhead.
+ *   /tp Username BlockheadName X Y         Target a Blockhead owned by a specific player.
+ *   /tp Username BlockheadName destination Same destinations as above.
+ *
+ * A Blockhead name must be unique across online players. If multiple players use
+ * that name, include the owner's username. Duplicate names owned by one player
+ * prefer the Blockhead marked active in current network data. Players may
+ * teleport their own Blockheads; moving another player's Blockhead requires
+ * moderator/admin permission.
  *
  * Teleports are persisted to world_db after a five-second warning and completed
  * disconnect. The player reconnects at the requested destination.
@@ -472,45 +475,90 @@ static id TPR_FindActiveBlockhead(id dynamicWorld, id clientID) {
     return nil;
 }
 
-static id TPR_FindBlockheadByName(id dynamicWorld, const char *name) {
-    if (!dynamicWorld || !name || !*name) return nil;
+typedef enum {
+    TPR_BLOCKHEAD_NOT_FOUND = 0,
+    TPR_BLOCKHEAD_FOUND = 1,
+    TPR_BLOCKHEAD_AMBIGUOUS = 2
+} TPR_BlockheadLookupStatus;
+
+static int TPR_CompareStringToCString(id value, const char *text) {
+    if (!value || !text || !*text) return 1;
+
+    id wanted = TPR_String(text);
+    if (!wanted) return 1;
+
+    SEL compareSel = sel_registerName("caseInsensitiveCompare:");
+    IMP compareImp = objc_msg_lookup(value, compareSel);
+    if (!compareImp) return 1;
+
+    return (int)((TPR_CompareIMP)compareImp)(value, compareSel, wanted);
+}
+
+/*
+ * Resolve Blockhead.name, not clientName (which is the owning player's name).
+ * Without an owner filter, duplicate names belonging to different client IDs
+ * are ambiguous. Multiple same-name Blockheads belonging to one client are
+ * resolved by preferring isCurrentlyActiveBlockheadAccordingToNetData.
+ */
+static TPR_BlockheadLookupStatus TPR_FindBlockheadByName(
+    id dynamicWorld, const char *blockheadName, const char *ownerName,
+    id *resolvedBlockhead) {
+    if (resolvedBlockhead) *resolvedBlockhead = nil;
+    if (!dynamicWorld || !blockheadName || !*blockheadName ||
+        !resolvedBlockhead) {
+        return TPR_BLOCKHEAD_NOT_FOUND;
+    }
 
     id blockheads = TPR_ObjectIvar(dynamicWorld, "netBlockheads");
-    if (!blockheads) return nil;
-
-    id wanted = TPR_String(name);
-    if (!wanted) return nil;
+    if (!blockheads) return TPR_BLOCKHEAD_NOT_FOUND;
 
     SEL countSel = sel_registerName("count");
     SEL indexSel = sel_registerName("objectAtIndex:");
-    SEL compareSel = sel_registerName("caseInsensitiveCompare:");
     IMP countImp = objc_msg_lookup(blockheads, countSel);
     IMP indexImp = objc_msg_lookup(blockheads, indexSel);
-    if (!countImp || !indexImp) return nil;
+    if (!countImp || !indexImp) return TPR_BLOCKHEAD_NOT_FOUND;
 
     unsigned long count = ((TPR_CountIMP)countImp)(blockheads, countSel);
+    id firstMatch = nil;
+    id firstClientID = nil;
+    id activeMatch = nil;
+    bool multipleOwners = false;
 
     for (unsigned long i = 0; i < count; i++) {
         id blockhead = ((TPR_ObjectAtIndexIMP)indexImp)(blockheads, indexSel, i);
         if (!blockhead) continue;
 
-        id playerName = TPR_ObjectIvar(blockhead, "clientName");
-        if (!playerName) continue;
+        id name = TPR_ObjectIvar(blockhead, "name");
+        if (TPR_CompareStringToCString(name, blockheadName) != 0) continue;
 
-        IMP compareImp = objc_msg_lookup(playerName, compareSel);
-        if (!compareImp ||
-            ((TPR_CompareIMP)compareImp)(playerName, compareSel, wanted) != 0) {
+        id clientName = TPR_ObjectIvar(blockhead, "clientName");
+        if (ownerName && TPR_CompareStringToCString(clientName, ownerName) != 0)
             continue;
+
+        id candidateClientID = TPR_ObjectIvar(blockhead, "clientID");
+        if (!candidateClientID) continue;
+
+        if (!firstMatch) {
+            firstMatch = blockhead;
+            firstClientID = candidateClientID;
+        } else if (!TPR_StringEquals(firstClientID, candidateClientID)) {
+            multipleOwners = true;
         }
 
         bool active = TPR_IsActiveBlockhead(blockhead);
         fprintf(stderr,
-                "[Teleportation] Name candidate '%s' %p active=%d.\n",
-                name, blockhead, active ? 1 : 0);
-        if (active) return blockhead;
+                "[Teleportation] Blockhead '%s' owned by '%s' %p active=%d.\n",
+                blockheadName,
+                clientName && TPR_UTF8(clientName) ? TPR_UTF8(clientName) : "unknown",
+                blockhead, active ? 1 : 0);
+        if (active && !activeMatch) activeMatch = blockhead;
     }
 
-    return nil;
+    if (!firstMatch) return TPR_BLOCKHEAD_NOT_FOUND;
+    if (multipleOwners) return TPR_BLOCKHEAD_AMBIGUOUS;
+
+    *resolvedBlockhead = activeMatch ? activeMatch : firstMatch;
+    return TPR_BLOCKHEAD_FOUND;
 }
 
 static id TPR_PlayerNameForID(id server, id clientID) {
@@ -2015,7 +2063,8 @@ static bool TP_GetSavedCoordinates(const char *playerName, uint64_t *position,
 
 
 static void TP_ShowUsage(id server) {
-    TPR_SendMessage(server, "[Teleport] /tp X Y | /tp Player X Y (mod/admin) | /tp Player | /tp p1 p2 | /tp spawn | /tp coords | /tp Player coords");
+    TPR_SendMessage(server,
+        "[Teleport] /tp BlockheadName X Y | /tp BlockheadName spawn|coords|OtherBlockhead | /tp Username BlockheadName X Y | /tp Username BlockheadName destination");
 }
 
 static void TP_HandleCommand(id self, SEL command, id commandString, id clientID) {
@@ -2031,164 +2080,165 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
     snprintf(buffer, sizeof(buffer), "%s", raw);
 
     char *save = NULL;
-    char *token = strtok_r(buffer, " \t\r\n", &save); /* /tp */
-    char *args[4] = {0};
+    char *token = strtok_r(buffer, " \t\r\n", &save);
+    char *args[5] = {0};
     int count = 0;
-    while ((token = strtok_r(NULL, " \t\r\n", &save)) != NULL && count < 4) {
+    while ((token = strtok_r(NULL, " \t\r\n", &save)) != NULL && count < 5)
         args[count++] = token;
-    }
 
-    if (count < 1 || count > 3) {
+    if (count < 2 || count > 4) {
         TP_ShowUsage(self);
         TP_DrainPool(pool);
         return;
     }
+
     id world = TP_GetWorld(self);
     id dynamicWorld = TP_ObjectIvar(world, "dynamicWorld");
     id senderAlias = TP_PlayerNameForID(self, clientID);
-    id senderBlockhead = TP_FindBlockheadByClientID(dynamicWorld, clientID);
-
-    if (!senderBlockhead && senderAlias) {
-        const char *alias = TP_UTF8(senderAlias);
-        senderBlockhead = TP_FindBlockheadByName(dynamicWorld, alias);
-    }
-
-    const char *senderName = TP_UTF8(senderAlias);
-    if ((!senderName || !*senderName) && senderBlockhead) {
-        senderName = TP_UTF8(TP_ObjectIvar(senderBlockhead, "clientName"));
-    }
-
     bool hasPermission = TP_IsModeratorOrAdmin(self, clientID, senderAlias);
 
-    /* /tp X Y: move the command sender to explicit tile coordinates. */
-    if (count == 2) {
-        int32_t x = 0, y = 0;
-        if (TP_ParseCoordinate(args[0], &x) &&
-            TP_ParseCoordinate(args[1], &y)) {
-            uint64_t destination = TP_PackPosition(x, y);
-            if (!senderBlockhead) {
-                TPR_SendMessage(self, "[Teleport] Could not find your active Blockhead.");
-            } else {
-                TP_QueueTeleport(self, world, senderBlockhead, destination, senderName);
-            }
-            TP_DrainPool(pool);
-            return;
-        }
-    }
+    const char *ownerName = NULL;
+    const char *blockheadName = NULL;
+    const char *destinationName = NULL;
+    bool hasCoordinates = false;
+    int32_t x = 0, y = 0;
 
-    /* /tp PlayerName X Y: move another player to explicit coordinates. */
-    if (count == 3) {
-        int32_t x = 0, y = 0;
-        if (!TP_ParseCoordinate(args[1], &x) ||
-            !TP_ParseCoordinate(args[2], &y)) {
+    /*
+     * Supported forms:
+     *   /tp BlockheadName X Y
+     *   /tp Username BlockheadName X Y
+     *   /tp BlockheadName destination
+     *   /tp Username BlockheadName destination
+     */
+    if (count == 3 &&
+        TP_ParseCoordinate(args[1], &x) &&
+        TP_ParseCoordinate(args[2], &y)) {
+        blockheadName = args[0];
+        hasCoordinates = true;
+    } else if (count == 4) {
+        if (!TP_ParseCoordinate(args[2], &x) ||
+            !TP_ParseCoordinate(args[3], &y)) {
             TP_ShowUsage(self);
             TP_DrainPool(pool);
             return;
         }
-
-        if (!hasPermission) {
-            TPR_SendMessage(self, "[Teleport] Only moderators and admins can teleport another player.");
-            TP_DrainPool(pool);
-            return;
-        }
-
-        id targetPlayer = TP_FindBlockheadByName(dynamicWorld, args[0]);
-        if (!targetPlayer) {
-            TPR_SendMessage(self, "[Teleport] Target player not found or not online.");
-            TP_DrainPool(pool);
-            return;
-        }
-
-        const char *targetName = TP_UTF8(TP_ObjectIvar(targetPlayer, "clientName"));
-        uint64_t destination = TP_PackPosition(x, y);
-        TP_QueueTeleport(self, world, targetPlayer, destination,
-                         targetName && *targetName ? targetName : args[0]);
+        ownerName = args[0];
+        blockheadName = args[1];
+        hasCoordinates = true;
+    } else if (count == 2) {
+        blockheadName = args[0];
+        destinationName = args[1];
+    } else if (count == 3) {
+        ownerName = args[0];
+        blockheadName = args[1];
+        destinationName = args[2];
+    } else {
+        TP_ShowUsage(self);
         TP_DrainPool(pool);
         return;
     }
 
-    if (count == 1 && strcasecmp(args[0], "spawn") == 0) {
-        uint64_t destination = 0;
-        if (!senderBlockhead) {
-            TPR_SendMessage(self, "[Teleport] Could not find your active Blockhead.");
-        } else if (!TP_GetSpawnPosition(world, &destination)) {
-            TPR_SendMessage(self, "[Teleport] The world's starting portal position was unavailable.");
+    id targetBlockhead = nil;
+    TPR_BlockheadLookupStatus targetStatus = TPR_FindBlockheadByName(
+        dynamicWorld, blockheadName, ownerName, &targetBlockhead
+    );
+    if (targetStatus == TPR_BLOCKHEAD_AMBIGUOUS) {
+        char message[320];
+        snprintf(message, sizeof(message),
+            "[Teleport] Multiple players have a Blockhead named '%s'. Please use /tp username blockheadname destination.",
+            blockheadName);
+        TPR_SendMessage(self, message);
+        TP_DrainPool(pool);
+        return;
+    }
+    if (targetStatus != TPR_BLOCKHEAD_FOUND || !targetBlockhead) {
+        char message[260];
+        if (ownerName) {
+            snprintf(message, sizeof(message),
+                "[Teleport] Could not find an online Blockhead named '%s' owned by '%s'.",
+                blockheadName, ownerName);
         } else {
-            TP_QueueTeleport(self, world, senderBlockhead, destination, senderName);
+            snprintf(message, sizeof(message),
+                "[Teleport] Could not find an online Blockhead named '%s'.",
+                blockheadName);
         }
+        TPR_SendMessage(self, message);
         TP_DrainPool(pool);
         return;
     }
 
-    if (count == 1 && strcasecmp(args[0], "coords") == 0) {
-        uint64_t destination = 0;
-        if (!senderBlockhead || !senderName || !*senderName) {
-            TPR_SendMessage(self, "[Teleport] Could not identify your player.");
-        } else if (TP_GetSavedCoordinates(senderName, &destination, self)) {
-            TP_QueueTeleport(self, world, senderBlockhead, destination, senderName);
-        }
+    id targetClientID = TPR_ObjectIvar(targetBlockhead, "clientID");
+    bool isOwnBlockhead = clientID && targetClientID &&
+                          TPR_StringEquals(clientID, targetClientID);
+    if (clientID && !isOwnBlockhead && !hasPermission) {
+        TPR_SendMessage(self,
+            "[Teleport] You can teleport your own Blockheads. Moving another player's Blockhead requires moderator/admin permission.");
         TP_DrainPool(pool);
         return;
     }
 
-    if (count == 1) {
-        /* /tp PlayerName: move the command sender to that player's position. */
-        id destinationPlayer = TP_FindBlockheadByName(dynamicWorld, args[0]);
-        uint64_t destination = 0;
-        if (!senderBlockhead) {
-            TPR_SendMessage(self, "[Teleport] Could not find your active Blockhead.");
-        } else if (!destinationPlayer) {
-            TPR_SendMessage(self, "[Teleport] Player not found or not online.");
-        } else if (!TP_GetBlockheadPosition(destinationPlayer, &destination)) {
-            TPR_SendMessage(self, "[Teleport] Could not read that player's position.");
-        } else {
-            TP_QueueTeleport(self, world, senderBlockhead, destination, senderName);
-        }
-        TP_DrainPool(pool);
-        return;
-    }
+    id targetOwnerObject = TPR_ObjectIvar(targetBlockhead, "clientName");
+    const char *targetOwnerName = TPR_UTF8(targetOwnerObject);
+    if (!targetOwnerName || !*targetOwnerName) targetOwnerName = ownerName;
+    if (!targetOwnerName || !*targetOwnerName) targetOwnerName = "Player";
 
-    /* The two-target and named-coordinates forms both move another player. */
-    if (!hasPermission) {
-        TPR_SendMessage(self, "[Teleport] Only moderators and admins can teleport another player.");
-        TP_DrainPool(pool);
-        return;
-    }
+    id targetNameObject = TPR_ObjectIvar(targetBlockhead, "name");
+    const char *resolvedBlockheadName = TPR_UTF8(targetNameObject);
+    if (!resolvedBlockheadName || !*resolvedBlockheadName)
+        resolvedBlockheadName = blockheadName;
 
-    id targetPlayer = TP_FindBlockheadByName(dynamicWorld, args[0]);
-    if (!targetPlayer) {
-        TPR_SendMessage(self, "[Teleport] Target player not found or not online.");
-        TP_DrainPool(pool);
-        return;
-    }
+    char targetLabel[220];
+    snprintf(targetLabel, sizeof(targetLabel), "%s (%s)",
+             resolvedBlockheadName, targetOwnerName);
 
     uint64_t destination = 0;
-    if (strcasecmp(args[1], "coords") == 0) {
-        const char *targetName = TP_UTF8(TP_ObjectIvar(targetPlayer, "clientName"));
-        if (!targetName || !*targetName) {
-            TPR_SendMessage(self, "[Teleport] Could not identify the target player's name.");
-        } else if (TP_GetSavedCoordinates(targetName, &destination, self)) {
-            TP_QueueTeleport(self, world, targetPlayer, destination, targetName);
+    if (hasCoordinates) {
+        destination = TP_PackPosition(x, y);
+    } else if (strcasecmp(destinationName, "spawn") == 0) {
+        if (!TP_GetSpawnPosition(world, &destination)) {
+            TPR_SendMessage(self,
+                "[Teleport] The world's starting portal position was unavailable.");
+            TP_DrainPool(pool);
+            return;
         }
-        TP_DrainPool(pool);
-        return;
+    } else if (strcasecmp(destinationName, "coords") == 0) {
+        if (!TP_GetSavedCoordinates(targetOwnerName, &destination, self)) {
+            TP_DrainPool(pool);
+            return;
+        }
+    } else {
+        id destinationBlockhead = nil;
+        TPR_BlockheadLookupStatus destinationStatus = TPR_FindBlockheadByName(
+            dynamicWorld, destinationName, NULL, &destinationBlockhead
+        );
+        if (destinationStatus == TPR_BLOCKHEAD_AMBIGUOUS) {
+            char message[300];
+            snprintf(message, sizeof(message),
+                "[Teleport] Multiple players have a destination Blockhead named '%s'. Use a unique Blockhead name.",
+                destinationName);
+            TPR_SendMessage(self, message);
+            TP_DrainPool(pool);
+            return;
+        }
+        if (destinationStatus != TPR_BLOCKHEAD_FOUND ||
+            !destinationBlockhead) {
+            char message[260];
+            snprintf(message, sizeof(message),
+                "[Teleport] Could not find a destination Blockhead named '%s'.",
+                destinationName);
+            TPR_SendMessage(self, message);
+            TP_DrainPool(pool);
+            return;
+        }
+        if (!TP_GetBlockheadPosition(destinationBlockhead, &destination)) {
+            TPR_SendMessage(self,
+                "[Teleport] Could not read the destination Blockhead's position.");
+            TP_DrainPool(pool);
+            return;
+        }
     }
 
-    id destinationPlayer = TP_FindBlockheadByName(dynamicWorld, args[1]);
-    if (!destinationPlayer) {
-        TPR_SendMessage(self, "[Teleport] Destination player not found or not online.");
-        TP_DrainPool(pool);
-        return;
-    }
-    if (!TP_GetBlockheadPosition(destinationPlayer, &destination)) {
-        TPR_SendMessage(self, "[Teleport] Could not read the destination player's position.");
-        TP_DrainPool(pool);
-        return;
-    }
-
-    const char *targetName = TP_UTF8(TP_ObjectIvar(targetPlayer, "clientName"));
-    TP_QueueTeleport(self, world, targetPlayer, destination,
-                     targetName && *targetName ? targetName : args[0]);
+    TP_QueueTeleport(self, world, targetBlockhead, destination, targetLabel);
     TP_DrainPool(pool);
 }
 
