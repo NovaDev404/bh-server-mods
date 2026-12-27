@@ -1,4 +1,11 @@
-//Commands: /p1   /p2   /set <blocktype_id_or_name>   /del <blocktype_id_or_name_(Or leave empty for del all)>
+// Coordinate WorldEdit commands:
+//   /setblock X Y BLOCK
+//   /fill X1 Y1 X2 Y2 BLOCK
+//   /del X Y [BLOCK]
+//   /del X1 Y1 X2 Y2 [BLOCK]
+//   /replace X Y OLD NEW
+//   /replace X1 Y1 X2 Y2 OLD NEW
+// All commands require the Coordinates mod to be enabled.
 //   /replace <old_blocktype_id_or_name> <new_blocktype_id_or_name>
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -11,6 +18,8 @@
 #include <stdint.h>
 #include <math.h>
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 
 // --- Native Includes ---
@@ -70,8 +79,6 @@
 #define WE_SAFE_ID  1 
 #define WE_AIR_ID   2
 
-enum WEMode { WE_OFF = 0, WE_MODE_P1, WE_MODE_P2 };
-
 // --- STRUCTS ---
 typedef struct { int x; int y; } WE_IntPair;
 
@@ -97,6 +104,7 @@ typedef void (*WE_ChatFunc)(id, SEL, id, BOOL, id);
 typedef const char* (*WE_StrFunc)(id, SEL);
 typedef id   (*WE_StrFactoryFunc)(id, SEL, const char*);
 typedef void* (*WE_TileAtFunc)(int, int, id);
+typedef int (*WE_CoordinatesEnabledFunc)(void);
 
 // Pool IMPs
 typedef id   (*WE_AllocFunc)(id, SEL);
@@ -116,12 +124,6 @@ static WE_TileAtFunc       WE_U_CppTileAt = NULL;
 
 static id WE_U_World = NULL;
 static id WE_U_Server = NULL;
-
-static int WE_U_Mode = WE_OFF;
-static WE_IntPair WE_U_P1 = {0, 0};
-static WE_IntPair WE_U_P2 = {0, 0};
-static bool WE_U_HasP1 = false;
-static bool WE_U_HasP2 = false;
 
 // --- HELPERS ---
 static const char* WE_GetStr(id strObj) {
@@ -152,8 +154,18 @@ static void WE_Chat(const char* fmt, ...) {
 
 // --- FULL PARSER ---
 static WE_BlockDef WE_Parse(const char* input) {
-    WE_BlockDef def = {WE_AIR_ID, 0, 0}; 
-    if (isdigit(input[0])) { def.fgID = atoi(input); return def; }
+    WE_BlockDef def = {-1, 0, 0};
+    if (!input || !*input) return def;
+
+    if (isdigit((unsigned char)input[0])) {
+        errno = 0;
+        char *end = NULL;
+        long parsed = strtol(input, &end, 10);
+        if (errno == ERANGE || end == input || !end || *end != '\0' ||
+            parsed < 0 || parsed > 255) return def;
+        def.fgID = (int)parsed;
+        return def;
+    }
 
     // === TILE TYPES ===
     if (strcasecmp(input, "rock") == 0)             { def.fgID = 0x1; return def; }
@@ -280,7 +292,7 @@ static WE_BlockDef WE_Parse(const char* input) {
     if (strcasecmp(input, "steel_downlight") == 0){ def.fgID = 0; def.contentID = 0x66; return def; }
     if (strcasecmp(input, "steel_uplight") == 0)  { def.fgID = 0; def.contentID = 0x69; return def; }
 
-    def.fgID = 1; return def;
+    def.fgID = -1; return def;
 }
 
 static void* WE_GetPtr(WE_IntPair pos) {
@@ -368,221 +380,395 @@ static void WE_U_Nuke(WE_IntPair pos) {
     }
 }
 
-// --- OPERATIONS ---
+// --- COORDINATE OPERATIONS ---
 
-static void WE_U_Place(WE_IntPair pos, WE_BlockDef def, id client, id safeStr) {
-    if (!WE_U_Real_Fill || !WE_U_World) return;
-    
-    unsigned long long packedPos = ((unsigned long long)pos.y << 32) | (unsigned int)pos.x;
+static bool WE_ParseCoordinate(const char *input, int32_t *value) {
+    if (!input || !*input || !value) return false;
 
-    // 1. SAFE INIT (Use Stone/ID 1)
-    // IMPORTANT: Pass 'client' and 'safeStr' (from Outer Pool)
-    WE_U_Real_Fill(WE_U_World, sel_registerName(SEL_FILL_LONG), 
-                   NULL, packedPos, WE_SAFE_ID, def.dataA, 0, 
-                   client, NULL, NULL, safeStr);
-
-    // 2. DIRTY WRITE (Universal Overwrite)
-    void* tilePtr = WE_GetPtr(pos);
-    if (tilePtr) {
-        uint8_t* raw = (uint8_t*)tilePtr;
-        raw[0] = (uint8_t)def.fgID; 
-        raw[3] = (uint8_t)def.contentID;
+    errno = 0;
+    char *end = NULL;
+    long parsed = strtol(input, &end, 10);
+    if (errno == ERANGE || end == input || !end || *end != '\0' ||
+        parsed < INT32_MIN || parsed > INT32_MAX) {
+        return false;
     }
+
+    *value = (int32_t)parsed;
+    return true;
 }
 
-static void WE_U_RunOp(int operation, WE_BlockDef def1, WE_BlockDef def2, id client) {
-    if (!WE_U_HasP1 || !WE_U_HasP2) { WE_Chat("[WE] Error: Set P1 & P2 first."); return; }
-    
-    int x1 = (WE_U_P1.x < WE_U_P2.x) ? WE_U_P1.x : WE_U_P2.x;
-    int x2 = (WE_U_P1.x > WE_U_P2.x) ? WE_U_P1.x : WE_U_P2.x;
-    int y1 = (WE_U_P1.y < WE_U_P2.y) ? WE_U_P1.y : WE_U_P2.y;
-    int y2 = (WE_U_P1.y > WE_U_P2.y) ? WE_U_P1.y : WE_U_P2.y;
-    
-    int totalBlocks = (abs(x2 - x1) + 1) * (abs(y2 - y1) + 1);
-    
-    // === LIMITS CAP ===
-    int limit = 2000000;
-    if (operation == 1) limit = 25000; // DEL limit
-    if (operation == 2) limit = 5000;  // SET limit
+static bool WE_CoordinatesModEnabled(void) {
+    WE_CoordinatesEnabledFunc check =
+        (WE_CoordinatesEnabledFunc)dlsym(RTLD_DEFAULT, "BH_Coordinates_IsEnabled");
+    return check && check() == 1;
+}
 
-    if (totalBlocks > limit) {
-        WE_Chat("[WE] Error: Selection too large (%d blocks). Max for this command is %d.", totalBlocks, limit);
+static id WE_GetServerWorld(id server) {
+    if (!server) return nil;
+    Ivar ivar = class_getInstanceVariable(object_getClass(server), "world");
+    if (!ivar) return nil;
+
+    id world = nil;
+    memcpy(&world, (char *)server + ivar_getOffset(ivar), sizeof(world));
+    return world;
+}
+
+static void WE_U_RunOp(int operation, WE_IntPair p1, WE_IntPair p2,
+                       WE_BlockDef def1, WE_BlockDef def2, id client) {
+    int32_t x1 = p1.x < p2.x ? p1.x : p2.x;
+    int32_t x2 = p1.x > p2.x ? p1.x : p2.x;
+    int32_t y1 = p1.y < p2.y ? p1.y : p2.y;
+    int32_t y2 = p1.y > p2.y ? p1.y : p2.y;
+
+    if (y1 < 0 || y2 > 1024) {
+        WE_Chat("[WE] Error: Y coordinates must be between 0 and 1024.");
         return;
     }
 
-    int count = 0;
-    if (!WE_U_CppTileAt) { WE_Chat("[WE] Critical: Reader Error."); return; }
+    uint64_t width = (uint64_t)((int64_t)x2 - (int64_t)x1 + 1);
+    uint64_t height = (uint64_t)((int64_t)y2 - (int64_t)y1 + 1);
+    uint64_t totalBlocks = width * height;
 
-    WE_Chat("[WE] Processing area...");
+    uint64_t limit = 2000000;
+    if (operation == 1) limit = 25000;  // DEL limit
+    if (operation == 2) limit = 5000;   // FILL limit
 
-    // === MEMORY MANAGEMENT (CRASH FIX - Outer Pool) ===
+    if (totalBlocks == 0 || totalBlocks > limit) {
+        WE_Chat("[WE] Error: Area contains %llu tiles. Maximum: %llu.",
+                (unsigned long long)totalBlocks, (unsigned long long)limit);
+        return;
+    }
+
+    if (!WE_U_CppTileAt) {
+        WE_Chat("[WE] Error: World tile reader is unavailable.");
+        return;
+    }
+
+    if (!WE_U_World) {
+        WE_Chat("[WE] Error: World is not ready yet.");
+        return;
+    }
+
+    WE_Chat("[WE] Processing %llu tile(s)...",
+            (unsigned long long)totalBlocks);
+
     Class PoolClass = objc_getClass("NSAutoreleasePool");
-    if (!PoolClass) { printf("[WE] Fatal: NSAutoreleasePool not found.\n"); return; }
+    if (!PoolClass) {
+        WE_Chat("[WE] Error: Autorelease pool is unavailable.");
+        return;
+    }
 
     SEL selAlloc = sel_registerName(SEL_ALLOC);
     SEL selInit = sel_registerName(SEL_INIT);
     SEL selDrain = sel_registerName(SEL_DRAIN);
 
-    WE_AllocFunc impAlloc = (WE_AllocFunc)method_getImplementation(class_getClassMethod(PoolClass, selAlloc));
-    WE_InitFunc impInit = (WE_InitFunc)method_getImplementation(class_getInstanceMethod(PoolClass, selInit));
-    WE_DrainFunc impDrain = (WE_DrainFunc)method_getImplementation(class_getInstanceMethod(PoolClass, selDrain));
+    Method allocMethod = class_getClassMethod(PoolClass, selAlloc);
+    Method initMethod = class_getInstanceMethod(PoolClass, selInit);
+    Method drainMethod = class_getInstanceMethod(PoolClass, selDrain);
+    if (!allocMethod || !initMethod || !drainMethod) {
+        WE_Chat("[WE] Error: Could not initialise memory management.");
+        return;
+    }
 
-    // 1. OUTER POOL: Holds long-living objects like 'safeStr'
+    WE_AllocFunc impAlloc = (WE_AllocFunc)method_getImplementation(allocMethod);
+    WE_InitFunc impInit = (WE_InitFunc)method_getImplementation(initMethod);
+    WE_DrainFunc impDrain = (WE_DrainFunc)method_getImplementation(drainMethod);
+    if (!impAlloc || !impInit || !impDrain) {
+        WE_Chat("[WE] Error: Could not initialise memory management.");
+        return;
+    }
+
     id outerPool = impInit(impAlloc((id)PoolClass, selAlloc), selInit);
+    if (!outerPool) {
+        WE_Chat("[WE] Error: Could not create memory pool.");
+        return;
+    }
 
-    // 2. SAFE STRING: Created in Outer Pool scope
     id safeStr = WE_MkStr("WE");
-
-    // 3. INNER POOL: For garbage collection inside the loop
     id innerPool = impInit(impAlloc((id)PoolClass, selAlloc), selInit);
+    if (!innerPool) {
+        impDrain(outerPool, selDrain);
+        WE_Chat("[WE] Error: Could not create memory pool.");
+        return;
+    }
 
-    for (int x = x1; x <= x2; x++) {
-        for (int y = y1; y <= y2; y++) {
-            
-            // Garbage Collection every 100 blocks
-            if (count % 100 == 0 && count > 0) {
-                impDrain(innerPool, selDrain); 
+    int changed = 0;
+    int skippedUnloaded = 0;
+    uint64_t scanned = 0;
+
+    for (int64_t x = x1; x <= x2; x++) {
+        for (int64_t y = y1; y <= y2; y++) {
+            if (scanned > 0 && scanned % 100 == 0) {
+                impDrain(innerPool, selDrain);
                 innerPool = impInit(impAlloc((id)PoolClass, selAlloc), selInit);
+                if (!innerPool) {
+                    WE_Chat("[WE] Error: Could not renew memory pool.");
+                    goto cleanup;
+                }
+            }
+            scanned++;
+
+            WE_IntPair pos = {(int32_t)x, (int32_t)y};
+            void *tilePtr = WE_GetPtr(pos);
+
+            /*
+             * tileAtWorldPositionLoaded returns NULL for unloaded chunks.
+             * Do not mutate those coordinates: doing so can create invalid
+             * tiles or corrupt chunk data.
+             */
+            if (!tilePtr) {
+                skippedUnloaded++;
+                continue;
             }
 
-            WE_IntPair currentPos = {x, y};
-            void* tilePtr = WE_GetPtr(currentPos);
-            
-            int currentID = WE_AIR_ID;
-            int currentContent = 0;
+            uint8_t *raw = (uint8_t *)tilePtr;
+            int currentID = raw[0];
+            int currentContent = raw[3];
 
-            if (tilePtr) {
-                uint8_t* raw = (uint8_t*)tilePtr;
-                currentID = raw[0];
-                currentContent = raw[3];
-            }
-
-            // DEL
-            if (operation == 1) { 
+            if (operation == 1) { // DEL
                 bool shouldDelete = false;
-                if (def1.fgID == -1) shouldDelete = true; 
-                else {
-                    if (def1.contentID > 0) {
-                        if (currentID == def1.fgID && currentContent == def1.contentID) shouldDelete = true;
-                    } else {
-                        if (currentID == def1.fgID) shouldDelete = true;
-                    }
-                }
-                if (shouldDelete) { WE_U_Nuke(currentPos); count++; }
-            }
-            // SET (LAG FIX: Force Nuke + Place)
-            else if (operation == 2) { 
-                // NO Smart Fill. Force replace everything.
-                WE_U_Nuke(currentPos);
-                WE_U_Place(currentPos, def1, client, safeStr);
-                count++;
-            }
-            // REPLACE (Crash Fix logic)
-            else if (operation == 3) { 
-                bool match = false;
-                if (def1.fgID == WE_AIR_ID && currentID == 2) match = true;
-                else if (def1.contentID > 0) {
-                    if (currentID == def1.fgID && currentContent == def1.contentID) match = true;
+                if (def1.fgID == -1) {
+                    shouldDelete = true;
+                } else if (def1.contentID > 0) {
+                    shouldDelete = currentID == def1.fgID &&
+                                   currentContent == def1.contentID;
                 } else {
-                    if (currentID == def1.fgID) match = true;
+                    shouldDelete = currentID == def1.fgID;
                 }
-                
-                if (match) {
-                    if (currentID != WE_AIR_ID) {
-                        WE_U_Nuke(currentPos);
-                    }
-                    WE_U_Place(currentPos, def2, client, safeStr);
-                    count++;
+
+                if (shouldDelete) {
+                    WE_U_Nuke(pos);
+                    changed++;
+                }
+            } else if (operation == 2) { // FILL / SETBLOCK
+                WE_U_Nuke(pos);
+                WE_U_Place(pos, def1, client, safeStr);
+                changed++;
+            } else if (operation == 3) { // REPLACE
+                bool matches = false;
+                if (def1.contentID > 0) {
+                    matches = currentID == def1.fgID &&
+                              currentContent == def1.contentID;
+                } else {
+                    matches = currentID == def1.fgID;
+                }
+
+                if (matches) {
+                    if (currentID != WE_AIR_ID) WE_U_Nuke(pos);
+                    WE_U_Place(pos, def2, client, safeStr);
+                    changed++;
                 }
             }
         }
     }
-    
-    // Cleanup Pools
-    impDrain(innerPool, selDrain); 
-    impDrain(outerPool, selDrain); // Safe string dies here, safely
 
-    WE_Chat("[WE] Done. Modified %d blocks.", count);
+cleanup:
+    if (innerPool) impDrain(innerPool, selDrain);
+    impDrain(outerPool, selDrain);
+
+    if (skippedUnloaded > 0) {
+        WE_Chat("[WE] Done. Modified %d tile(s); skipped %d unloaded tile(s).",
+                changed, skippedUnloaded);
+    } else {
+        WE_Chat("[WE] Done. Modified %d tile(s).", changed);
+    }
 }
 
-// --- HOOKS ---
+// --- COMMAND HOOKS ---
 
-void WE_U_Hook_Fill(id self, SEL _cmd, void* tilePtr, unsigned long long packedPos, int type, uint16_t dA, uint16_t dB, id client, id saveDict, id bh, id clientName) {
-    if (WE_U_World == NULL) { WE_U_World = self; }
-    int x = (int)(packedPos & 0xFFFFFFFF);
-    int y = (int)(packedPos >> 32);
-    WE_IntPair pos = {x, y};
-
-    if (WE_U_Mode == WE_MODE_P1 && (type == 1 || type == 1024)) {
-        WE_U_P1 = pos; WE_U_HasP1 = true; WE_U_Mode = WE_OFF;
-        
-        if (WE_U_HasP2) {
-            int area = (abs(WE_U_P1.x - WE_U_P2.x) + 1) * (abs(WE_U_P1.y - WE_U_P2.y) + 1);
-            WE_Chat("[WE] Point 1 set. Selection area: %d blocks.", area);
-        } else {
-            WE_Chat("[WE] Point 1 set at (%d, %d).", x, y);
-        }
-    }
-    else if (WE_U_Mode == WE_MODE_P2 && (type == 1 || type == 1024)) {
-        WE_U_P2 = pos; WE_U_HasP2 = true; WE_U_Mode = WE_OFF;
-        
-        if (WE_U_HasP1) {
-            int area = (abs(WE_U_P1.x - WE_U_P2.x) + 1) * (abs(WE_U_P1.y - WE_U_P2.y) + 1);
-            WE_Chat("[WE] Point 2 set. Selection area: %d blocks.", area);
-        } else {
-            WE_Chat("[WE] Point 2 set at (%d, %d).", x, y);
-        }
-    }
-    if (WE_U_Real_Fill) WE_U_Real_Fill(self, _cmd, tilePtr, packedPos, type, dA, dB, client, saveDict, bh, clientName);
+static bool WE_IsWorldEditCommand(const char *command) {
+    return command &&
+        (strcasecmp(command, "/setblock") == 0 ||
+         strcasecmp(command, "/fill") == 0 ||
+         strcasecmp(command, "/del") == 0 ||
+         strcasecmp(command, "/replace") == 0);
 }
 
-bool WE_IsCommand(const char* text, const char* cmd) {
-    size_t cmdLen = strlen(cmd);
-    if (strncmp(text, cmd, cmdLen) != 0) return false;
-    return (text[cmdLen] == ' ' || text[cmdLen] == '\0');
+static void WE_U_Hook_Fill(id self, SEL _cmd, void *tilePtr,
+                           unsigned long long packedPos, int type,
+                           uint16_t dA, uint16_t dB, id client,
+                           id saveDict, id bh, id clientName) {
+    if (!WE_U_World) WE_U_World = self;
+
+    if (WE_U_Real_Fill) {
+        WE_U_Real_Fill(self, _cmd, tilePtr, packedPos, type, dA, dB,
+                       client, saveDict, bh, clientName);
+    }
 }
 
-void WE_U_Hook_Cmd(id self, SEL _cmd, id commandStr, id client) {
-    WE_U_Server = self; 
-    const char* raw = WE_GetStr(commandStr);
-    if (!raw) { WE_U_Real_Cmd(self, _cmd, commandStr, client); return; }
-    char text[256]; strncpy(text, raw, 255); text[255] = 0;
+static void WE_U_Hook_Cmd(id self, SEL _cmd, id commandStr, id client) {
+    WE_U_Server = self;
 
-    if (strcasecmp(text, "/we") == 0) {
-        WE_U_Mode = WE_OFF; WE_U_HasP1 = false; WE_U_HasP2 = false;
-        WE_Chat("[WE] Selection cleared."); return;
-    }
-    if (strcasecmp(text, "/p1") == 0) { WE_U_Mode = WE_MODE_P1; WE_Chat("[WE] Place a block to set Point 1."); return; }
-    if (strcasecmp(text, "/p2") == 0) { WE_U_Mode = WE_MODE_P2; WE_Chat("[WE] Place a block to set Point 2."); return; }
-
-    if (WE_IsCommand(text, "/del")) {
-        char* token = strtok(text, " "); char* arg = strtok(NULL, " "); 
-        WE_BlockDef target = arg ? WE_Parse(arg) : (WE_BlockDef){-1,0,0};
-        WE_Chat("[WE] Deleting %s...", arg ? arg : "selection");
-        WE_BlockDef dummy = {0}; WE_U_RunOp(1, target, dummy, client); return;
-    }
-    
-    if (WE_IsCommand(text, "/set")) {
-        char* token = strtok(text, " "); char* arg = strtok(NULL, " ");
-        if (arg) { 
-            WE_Chat("[WE] Setting %s...", arg);
-            WE_BlockDef def = WE_Parse(arg); WE_BlockDef dummy = {0}; 
-            WE_U_RunOp(2, def, dummy, client); 
-        } else WE_Chat("[WE] Usage: /set <block>");
+    const char *raw = WE_GetStr(commandStr);
+    if (!raw) {
+        if (WE_U_Real_Cmd) WE_U_Real_Cmd(self, _cmd, commandStr, client);
         return;
     }
 
-    if (WE_IsCommand(text, "/replace")) {
-        char* token = strtok(text, " "); char* arg1 = strtok(NULL, " "); char* arg2 = strtok(NULL, " ");
-        if (arg1 && arg2) {
-             WE_BlockDef d1 = WE_Parse(arg1); WE_BlockDef d2 = WE_Parse(arg2);
-             WE_U_RunOp(3, d1, d2, client);
-        } else WE_Chat("[WE] Usage: /replace <old> <new>");
+    char text[256];
+    strncpy(text, raw, sizeof(text) - 1);
+    text[sizeof(text) - 1] = '\0';
+
+    char *argv[8];
+    int argc = 0;
+    char *savePtr = NULL;
+    for (char *token = strtok_r(text, " \t\r\n", &savePtr);
+         token && argc < 8;
+         token = strtok_r(NULL, " \t\r\n", &savePtr)) {
+        argv[argc++] = token;
+    }
+
+    if (argc == 0 || !WE_IsWorldEditCommand(argv[0])) {
+        if (WE_U_Real_Cmd) WE_U_Real_Cmd(self, _cmd, commandStr, client);
         return;
     }
 
-    WE_U_Real_Cmd(self, _cmd, commandStr, client); return;
+    if (!WE_CoordinatesModEnabled()) {
+        WE_Chat("[WE] The Coordinates mod must be enabled to use WorldEdit.");
+        return;
+    }
+
+    if (!WE_U_World) WE_U_World = WE_GetServerWorld(self);
+
+    const char *command = argv[0];
+    int32_t x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+    WE_IntPair p1, p2;
+    WE_BlockDef def1 = {-1, 0, 0};
+    WE_BlockDef def2 = {-1, 0, 0};
+
+    if (strcasecmp(command, "/setblock") == 0) {
+        if (argc != 4 ||
+            !WE_ParseCoordinate(argv[1], &x1) ||
+            !WE_ParseCoordinate(argv[2], &y1)) {
+            WE_Chat("[WE] Usage: /setblock X Y BLOCK");
+            return;
+        }
+
+        def1 = WE_Parse(argv[3]);
+        if (def1.fgID < 0) {
+            WE_Chat("[WE] Error: Unknown block '%s'.", argv[3]);
+            return;
+        }
+
+        p1 = (WE_IntPair){x1, y1};
+        p2 = p1;
+        WE_U_RunOp(2, p1, p2, def1, def2, client);
+        return;
+    }
+
+    if (strcasecmp(command, "/fill") == 0) {
+        if (argc != 6 ||
+            !WE_ParseCoordinate(argv[1], &x1) ||
+            !WE_ParseCoordinate(argv[2], &y1) ||
+            !WE_ParseCoordinate(argv[3], &x2) ||
+            !WE_ParseCoordinate(argv[4], &y2)) {
+            WE_Chat("[WE] Usage: /fill X1 Y1 X2 Y2 BLOCK");
+            return;
+        }
+
+        def1 = WE_Parse(argv[5]);
+        if (def1.fgID < 0) {
+            WE_Chat("[WE] Error: Unknown block '%s'.", argv[5]);
+            return;
+        }
+
+        p1 = (WE_IntPair){x1, y1};
+        p2 = (WE_IntPair){x2, y2};
+        WE_U_RunOp(2, p1, p2, def1, def2, client);
+        return;
+    }
+
+    if (strcasecmp(command, "/del") == 0) {
+        bool single = argc == 3 || argc == 4;
+        bool area = argc == 5 || argc == 6;
+        if (!single && !area) {
+            WE_Chat("[WE] Usage: /del X Y [BLOCK] or /del X1 Y1 X2 Y2 [BLOCK]");
+            return;
+        }
+
+        if (!WE_ParseCoordinate(argv[1], &x1) ||
+            !WE_ParseCoordinate(argv[2], &y1)) {
+            WE_Chat("[WE] Error: Invalid coordinates.");
+            return;
+        }
+
+        const char *blockArg = NULL;
+        if (single) {
+            x2 = x1;
+            y2 = y1;
+            if (argc == 4) blockArg = argv[3];
+        } else {
+            if (!WE_ParseCoordinate(argv[3], &x2) ||
+                !WE_ParseCoordinate(argv[4], &y2)) {
+                WE_Chat("[WE] Error: Invalid coordinates.");
+                return;
+            }
+            if (argc == 6) blockArg = argv[5];
+        }
+
+        if (blockArg) {
+            def1 = WE_Parse(blockArg);
+            if (def1.fgID < 0) {
+                WE_Chat("[WE] Error: Unknown block '%s'.", blockArg);
+                return;
+            }
+        }
+
+        p1 = (WE_IntPair){x1, y1};
+        p2 = (WE_IntPair){x2, y2};
+        WE_U_RunOp(1, p1, p2, def1, def2, client);
+        return;
+    }
+
+    if (strcasecmp(command, "/replace") == 0) {
+        bool single = argc == 5;
+        bool area = argc == 7;
+        if (!single && !area) {
+            WE_Chat("[WE] Usage: /replace X Y OLD NEW or /replace X1 Y1 X2 Y2 OLD NEW");
+            return;
+        }
+
+        if (!WE_ParseCoordinate(argv[1], &x1) ||
+            !WE_ParseCoordinate(argv[2], &y1)) {
+            WE_Chat("[WE] Error: Invalid coordinates.");
+            return;
+        }
+
+        const char *oldArg = NULL;
+        const char *newArg = NULL;
+        if (single) {
+            x2 = x1;
+            y2 = y1;
+            oldArg = argv[3];
+            newArg = argv[4];
+        } else {
+            if (!WE_ParseCoordinate(argv[3], &x2) ||
+                !WE_ParseCoordinate(argv[4], &y2)) {
+                WE_Chat("[WE] Error: Invalid coordinates.");
+                return;
+            }
+            oldArg = argv[5];
+            newArg = argv[6];
+        }
+
+        def1 = WE_Parse(oldArg);
+        def2 = WE_Parse(newArg);
+        if (def1.fgID < 0) {
+            WE_Chat("[WE] Error: Unknown block '%s'.", oldArg);
+            return;
+        }
+        if (def2.fgID < 0) {
+            WE_Chat("[WE] Error: Unknown block '%s'.", newArg);
+            return;
+        }
+
+        p1 = (WE_IntPair){x1, y1};
+        p2 = (WE_IntPair){x2, y2};
+        WE_U_RunOp(3, p1, p2, def1, def2, client);
+        return;
+    }
 }
+
 
 static void* WE_U_Init(void* arg) {
     sleep(1);
