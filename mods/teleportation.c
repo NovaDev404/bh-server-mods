@@ -9,7 +9,7 @@
  *   /tp BlockheadName X Y                   Teleport a named Blockhead to coordinates.
  *   /listblockheads self|Player             List a player's online Blockheads.
  *
- * Destinations: self, spawn, coords, BlockheadName, or Player/BlockheadName.
+ * Destinations: self, spawn, BlockheadName, or Player/BlockheadName.
  * A plain name always means a Blockhead name, never a player name. Duplicate
  * Blockhead names across owners require Player/BlockheadName. Duplicate names
  * for one owner prefer the active Blockhead. Teleporting another player's
@@ -17,9 +17,7 @@
  *
  * Teleports are persisted to world_db after a five-second warning and completed
  * disconnect. The player reconnects at the requested destination.
- *
- * The optional "coords" destinations are enabled through the exported
- * BH_Coordinates_GetLast() function in coordinates.c.
+
  */
 
 #define _GNU_SOURCE
@@ -56,7 +54,6 @@ typedef unsigned char (*TP_BoolArgIMP)(id, SEL, id);
 typedef void (*TP_VoidObjectIMP)(id, SEL, id);
 typedef void (*TP_VoidPositionIMP)(id, SEL, uint64_t);
 typedef void (*TP_VoidIMP)(id, SEL);
-typedef int (*TP_GetSavedCoordsIMP)(const char *, int32_t *, int32_t *);
 
 typedef struct {
     int32_t x;
@@ -2036,37 +2033,9 @@ static bool TP_QueueTeleport(id server, id world, id target,
 }
 
 
-static TP_GetSavedCoordsIMP TP_GetCoordinatesAPI(void) {
-    return (TP_GetSavedCoordsIMP)dlsym(RTLD_DEFAULT, "BH_Coordinates_GetLast");
-}
-
-static bool TP_GetSavedCoordinates(const char *playerName, uint64_t *position,
-                                   id server) {
-    TP_GetSavedCoordsIMP getLast = TP_GetCoordinatesAPI();
-    if (!getLast) {
-        TPR_SendMessage(server,
-            "[Teleport] Install the Coordinates mod to use the 'coords' destination.");
-        return false;
-    }
-
-    int32_t x = 0, y = 0;
-    if (!getLast(playerName, &x, &y)) {
-        char message[220];
-        snprintf(message, sizeof(message),
-                 "[Teleport] %s has no saved coordinates. Run /coords first.",
-                 playerName && *playerName ? playerName : "That player");
-        TPR_SendMessage(server, message);
-        return false;
-    }
-
-    *position = TP_PackPosition(x, y);
-    return true;
-}
-
-
 static void TP_ShowUsage(id server) {
     TPR_SendMessage(server,
-        "[Teleport] /tp self|Blockhead|Player/Blockhead destination | /tp self|Blockhead|Player/Blockhead X Y. Destinations: self, spawn, coords, or a Blockhead selector.");
+        "[Teleport] /tp self|Blockhead|Player/Blockhead destination | /tp self|Blockhead|Player/Blockhead X Y. Destinations: self, spawn, or a Blockhead selector.");
 }
 
 static void TP_ShowListUsage(id server) {
@@ -2367,11 +2336,7 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
             TP_DrainPool(pool);
             return;
         }
-    } else if (strcasecmp(args[1], "coords") == 0) {
-        if (!TP_GetSavedCoordinates(targetOwnerName, &destination, self)) {
-            TP_DrainPool(pool);
-            return;
-        }
+    } else {
     } else {
         char destinationSelectorLabel[256];
         snprintf(destinationSelectorLabel, sizeof(destinationSelectorLabel), "%s", args[1]);
@@ -2454,12 +2419,6 @@ static void *TP_Install(void *unused) {
         sel_registerName("sendChatMessage:displayNotification:sendToClients:"));
     if (chatMethod) TP_RealChat = (TP_ChatIMP)method_getImplementation(chatMethod);
     TPR_RealChat = (TPR_ChatIMP)TP_RealChat;
-
-    if (TP_GetCoordinatesAPI()) {
-        printf("[Teleportation] Coordinates integration detected.\n");
-    } else {
-        printf("[Teleportation] Coordinates integration not loaded; /tp coords disabled.\n");
-    }
 
     return NULL;
 }
