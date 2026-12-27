@@ -2290,6 +2290,9 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
     id senderAlias = TP_PlayerNameForID(self, clientID);
     bool hasPermission = TP_IsModeratorOrAdmin(self, clientID, senderAlias);
 
+    char targetSelectorLabel[256];
+    snprintf(targetSelectorLabel, sizeof(targetSelectorLabel), "%s", args[0]);
+
     const char *ignoredOwner = NULL;
     bool targetIsSelf = false;
     TPR_BlockheadLookupStatus targetStatus = TPR_BLOCKHEAD_NOT_FOUND;
@@ -2301,8 +2304,8 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
     if (targetStatus == TPR_BLOCKHEAD_AMBIGUOUS) {
         char message[320];
         snprintf(message, sizeof(message),
-            "[Teleport] Multiple players have a Blockhead named '%s'. Use /tp Player/%s ...",
-            args[0], args[0]);
+            "[Teleport] Multiple players have a Blockhead named '%s'. Use /tp Player/BlockheadName ...",
+            targetSelectorLabel);
         TPR_SendMessage(self, message);
         TP_DrainPool(pool);
         return;
@@ -2315,7 +2318,7 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
         } else {
             snprintf(message, sizeof(message),
                 "[Teleport] Could not find an online Blockhead matching '%s'. Use Player/BlockheadName when specifying another player's Blockhead.",
-                args[0]);
+                targetSelectorLabel);
         }
         TPR_SendMessage(self, message);
         TP_DrainPool(pool);
@@ -2370,6 +2373,8 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
             return;
         }
     } else {
+        char destinationSelectorLabel[256];
+        snprintf(destinationSelectorLabel, sizeof(destinationSelectorLabel), "%s", args[1]);
         const char *destinationOwnerName = NULL;
         bool destinationIsSelf = false;
         TPR_BlockheadLookupStatus destinationStatus = TPR_BLOCKHEAD_NOT_FOUND;
@@ -2381,8 +2386,8 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
         if (destinationStatus == TPR_BLOCKHEAD_AMBIGUOUS) {
             char message[320];
             snprintf(message, sizeof(message),
-                "[Teleport] Multiple players have a Blockhead named '%s'. Use Player/%s as the destination.",
-                args[1], args[1]);
+                "[Teleport] Multiple players have a Blockhead named '%s'. Use Player/BlockheadName as the destination.",
+                destinationSelectorLabel);
             TPR_SendMessage(self, message);
             TP_DrainPool(pool);
             return;
@@ -2392,18 +2397,21 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
             char message[300];
             snprintf(message, sizeof(message),
                 "[Teleport] Could not find a destination Blockhead matching '%s'.",
-                args[1]);
+                destinationSelectorLabel);
             TPR_SendMessage(self, message);
             TP_DrainPool(pool);
             return;
         }
+        TPR_IntPair destinationPosition = {0, 0};
         if (!TPR_GetBlockheadPosition(destinationBlockhead,
-                                      (TPR_IntPair *)&destination)) {
+                                      &destinationPosition)) {
             TPR_SendMessage(self,
                 "[Teleport] Could not read the destination Blockhead's position.");
             TP_DrainPool(pool);
             return;
         }
+        destination = ((uint64_t)(uint32_t)destinationPosition.y << 32) |
+                      (uint32_t)destinationPosition.x;
         /* Destination ownership is intentionally unrestricted; only the
          * Blockhead being moved is subject to the mod/admin permission check. */
         (void)destinationOwnerName;
