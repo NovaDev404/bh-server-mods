@@ -407,6 +407,23 @@ static void WE_U_Nuke(WE_IntPair pos) {
     }
 }
 
+static void WE_U_Place(WE_IntPair pos, WE_BlockDef def, id client, id safeStr) {
+    if (!WE_U_Real_Fill || !WE_U_World) return;
+
+    unsigned long long packedPos = ((unsigned long long)pos.y << 32) | (unsigned int)pos.x;
+
+    WE_U_Real_Fill(WE_U_World, sel_registerName(SEL_FILL_LONG),
+                   NULL, packedPos, WE_SAFE_ID, def.dataA, 0,
+                   client, NULL, NULL, safeStr);
+
+    void* tilePtr = WE_GetPtr(pos);
+    if (tilePtr) {
+        uint8_t* raw = (uint8_t*)tilePtr;
+        raw[0] = (uint8_t)def.fgID;
+        raw[3] = (uint8_t)def.contentID;
+    }
+}
+
 // --- COORDINATE OPERATIONS ---
 
 static bool WE_ParseCoordinate(const char *input, int32_t *value) {
