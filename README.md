@@ -96,6 +96,7 @@ Patches are native C-based runtime modules stored in `patches/` and loaded as `.
 
 ### Critical patches (always enabled)
 
+- **`emoji_fix`:** Repairs legacy uppercase `\\Uhhhh` Unicode escapes, including UTF-16 surrogate pairs such as `\\UD83D\\UDE42`, at chat, property-list, and JSON boundaries. It also replaces malformed UTF-8 with U+FFFD while preserving valid UTF-8, skin-tone modifiers, flags, variation selectors, and ZWJ emoji sequences.
 - **`name_exploit`:** Blocks invalid or empty player names and known exploit strings.
 - **Native player-command routing:** In-game slash commands are handled by the server's native `BHServer` command path. The former Chat Command Bridge has been retired because it manually dispatched commands a second time.
 
@@ -104,6 +105,17 @@ Patches are native C-based runtime modules stored in `patches/` and loaded as `.
 The formatter preserves GNUstep output routing, passes unrecognised log prefixes through unchanged, and terminates each rewritten message with exactly one newline. It affects `NSLog` output, not direct `printf()` or `fprintf()` calls; patch-specific startup messages therefore retain their existing prefixes. Severity labels are coloured automatically on a terminal (`INFO` cyan, `WARN` yellow, `ERROR` red, `DEBUG` grey). Set `BH_LOG_COLOR=always` or `BH_LOG_COLOR=never` to override detection. The server manager enables colours in its live console while stripping ANSI codes from the saved log file.
 
 These critical patches cannot be disabled.
+
+### Emoji regression tests
+
+The Unicode normaliser has standalone regression tests for surrogate pairs, BMP and supplementary-plane escapes, ZWJ sequences, variation selectors, literal backslashes, malformed UTF-8, and JSON escaping.
+
+Run them from the repository root:
+
+```bash
+clang -std=c11 -Wall -Wextra -Werror -pedantic tests/emoji_fix_test.c -o /tmp/emoji_fix_test
+/tmp/emoji_fix_test
+```
 
 ### Optional mods (selected at startup)
 
