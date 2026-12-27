@@ -331,11 +331,12 @@ static id EF_HookPlistWrite(id self, SEL cmd, id object, unsigned long format,
 }
 static id EF_HookJSONRead(id self, SEL cmd, id data, unsigned long options,
                           id *error) {
-    return EF_RealJSONRead(self, cmd, EF_CleanJSONData(data), options, error);
+    id parsed = EF_RealJSONRead(self, cmd, EF_CleanJSONData(data), options, error);
+    return EF_CleanRoot(parsed);
 }
 static id EF_HookJSONWrite(id self, SEL cmd, id object, unsigned long options,
                            id *error) {
-    id data = EF_RealJSONWrite(self, cmd, object, options, error);
+    id data = EF_RealJSONWrite(self, cmd, EF_CleanRoot(object), options, error);
     return EF_CleanJSONData(data);
 }
 static bool EF_HookInstance(Class cls, const char *name, IMP hook,
