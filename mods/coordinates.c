@@ -34,6 +34,16 @@ typedef unsigned char (*COORDS_BoolGetterIMP)(id, SEL);
 static COORDS_CommandIMP COORDS_RealCommand = NULL;
 static COORDS_ChatIMP COORDS_RealChat = NULL;
 
+/*
+ * Teleportation uses this marker only to verify that the Coordinates mod is
+ * loaded before accepting direct numeric destinations. No coordinate data is
+ * exposed through this API.
+ */
+__attribute__((visibility("default")))
+int BH_Coordinates_IsEnabled(void) {
+    return 1;
+}
+
 static id COORDS_CreatePool(void) {
     Class cls = objc_getClass("NSAutoreleasePool");
     if (!cls) return nil;
