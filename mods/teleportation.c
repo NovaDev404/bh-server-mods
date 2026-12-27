@@ -10,6 +10,7 @@
  *   /listblockheads self|Player             List a player's online Blockheads.
  *
  * Destinations: self, spawn, BlockheadName, or Player/BlockheadName.
+ * Numeric X Y destinations require the Coordinates mod to be loaded.
  * A plain name always means a Blockhead name, never a player name. Duplicate
  * Blockhead names across owners require Player/BlockheadName. Duplicate names
  * for one owner prefer the active Blockhead. Teleporting another player's
@@ -54,6 +55,7 @@ typedef unsigned char (*TP_BoolArgIMP)(id, SEL, id);
 typedef void (*TP_VoidObjectIMP)(id, SEL, id);
 typedef void (*TP_VoidPositionIMP)(id, SEL, uint64_t);
 typedef void (*TP_VoidIMP)(id, SEL);
+typedef int (*TP_CoordinatesEnabledIMP)(void);
 
 typedef struct {
     int32_t x;
@@ -2038,6 +2040,13 @@ static void TP_ShowUsage(id server) {
         "[Teleport] /tp self|Blockhead|Player/Blockhead destination | /tp self|Blockhead|Player/Blockhead X Y. Destinations: self, spawn, or a Blockhead selector.");
 }
 
+/* The Coordinates mod exposes this marker only; no coordinate values are read. */
+static bool TP_CoordinatesModEnabled(void) {
+    TP_CoordinatesEnabledIMP check =
+        (TP_CoordinatesEnabledIMP)dlsym(RTLD_DEFAULT, "BH_Coordinates_IsEnabled");
+    return check && check() == 1;
+}
+
 static void TP_ShowListUsage(id server) {
     TPR_SendMessage(server,
         "[Teleport] /listblockheads self|Player");
@@ -2328,6 +2337,12 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
             TP_DrainPool(pool);
             return;
         }
+        if (!TP_CoordinatesModEnabled()) {
+            TPR_SendMessage(self,
+                "[Teleport] Enable the Coordinates mod to teleport to numeric coordinates.");
+            TP_DrainPool(pool);
+            return;
+        }
         destination = ((uint64_t)(uint32_t)y << 32) | (uint32_t)x;
     } else if (strcasecmp(args[1], "spawn") == 0) {
         if (!TPR_GetSpawnPosition(world, &destination)) {
@@ -2336,7 +2351,6 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
             TP_DrainPool(pool);
             return;
         }
-    } else {
     } else {
         char destinationSelectorLabel[256];
         snprintf(destinationSelectorLabel, sizeof(destinationSelectorLabel), "%s", args[1]);
