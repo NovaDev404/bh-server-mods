@@ -17,6 +17,7 @@
 #include <dlfcn.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
+#include <strings.h>
 #endif
 
 #define EF_MAX_CHAT (64U * 1024U)
@@ -210,10 +211,22 @@ static void EF_Release(id obj) {
     if (imp) ((void (*)(id, SEL))imp)(obj, sel);
 }
 
-/* Copy only containers that actually contain a repaired string. */
-static id EF_CleanTree(id obj, unsigned depth, size_t *budget) {
+/* Match only chat-related dictionary keys. The recursive scanner can walk
+ * unrelated containers to find nested chat records, but never rewrites their
+ * other strings (world names, signs, player metadata, and so on). */
+static bool EF_IsChatKey(id key) {
+    if (!EF_IsKind(key, "NSString")) return false;
+    SEL sel = sel_registerName("UTF8String");
+    IMP imp = objc_msg_lookup(key, sel);
+    const char *name = imp ? ((EF_UTF8IMP)imp)(key, sel) : NULL;
+    if (!name) return false;
+    return strcasecmp(name, "message") == 0 || strcasestr(name, "chat") != NULL;
+}
+static id EF_CleanTree(id obj, unsigned depth, size_t *budget,
+                       bool chatContext) {
     if (!obj || !budget || !*budget || depth > 32U) return obj;
-    if (EF_IsKind(obj, "NSString")) return EF_CleanString(obj);
+    if (EF_IsKind(obj, "NSString"))
+        return chatContext ? EF_CleanString(obj) : obj;
     bool dictionary = EF_IsKind(obj, "NSDictionary");
     bool array = !dictionary && EF_IsKind(obj, "NSArray");
     if (!dictionary && !array) return obj;
@@ -254,7 +267,8 @@ static id EF_CleanTree(id obj, unsigned depth, size_t *budget) {
             ? ((id (*)(id, SEL, id))valueImp)(obj,
                   sel_registerName("objectForKey:"), key)
             : ((id (*)(id, SEL, unsigned long))keyIndexImp)(obj, indexSel, i);
-        id clean = EF_CleanTree(value, depth + 1U, budget);
+        bool childContext = chatContext || (dictionary && EF_IsChatKey(key));
+        id clean = EF_CleanTree(value, depth + 1U, budget, childContext);
         if (clean == value) continue;
         if (!copy) {
             IMP copyImp = objc_msg_lookup(obj, copySel);
@@ -274,7 +288,7 @@ static id EF_CleanTree(id obj, unsigned depth, size_t *budget) {
 }
 static id EF_CleanRoot(id obj) {
     size_t budget = 65536U;
-    return EF_CleanTree(obj, 0U, &budget);
+    return EF_CleanTree(obj, 0U, &budget, false);
 }
 static id EF_MakeData(const unsigned char *s, size_t n) {
     Class cls = objc_getClass("NSData"); if (!cls || !s) return nil;
@@ -317,12 +331,11 @@ static id EF_HookPlistWrite(id self, SEL cmd, id object, unsigned long format,
 }
 static id EF_HookJSONRead(id self, SEL cmd, id data, unsigned long options,
                           id *error) {
-    id parsed = EF_RealJSONRead(self, cmd, EF_CleanJSONData(data), options, error);
-    return EF_CleanRoot(parsed);
+    return EF_RealJSONRead(self, cmd, EF_CleanJSONData(data), options, error);
 }
 static id EF_HookJSONWrite(id self, SEL cmd, id object, unsigned long options,
                            id *error) {
-    id data = EF_RealJSONWrite(self, cmd, EF_CleanRoot(object), options, error);
+    id data = EF_RealJSONWrite(self, cmd, object, options, error);
     return EF_CleanJSONData(data);
 }
 static bool EF_HookInstance(Class cls, const char *name, IMP hook,
