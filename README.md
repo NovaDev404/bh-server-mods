@@ -128,7 +128,8 @@ clang -std=c11 -Wall -Wextra -Werror -pedantic tests/emoji_fix_test.c -o /tmp/em
 | `pause_server_world` | Allows the world state to be frozen. |
 | `place_banned_blocks` | Allows admins to place normally restricted blocks. |
 | `spawn_any_tree` | Adds custom tree-generation utilities. |
-| `coordinates` | Adds `/coords` to print and save your current tile coordinates. |
+| `world_edit` | Adds `/setblock`, `/fill`, `/del`, and `/replace` using direct coordinates. Requires the Coordinates mod; skips unloaded tiles. |
+| `coordinates` | Adds `/coords` to display your own active Blockhead's tile coordinates. Required by coordinate-based WorldEdit commands. |
 | `teleportation` | Adds `/tp X Y`, `/tp PlayerName X Y` (mod/admin), `/tp PlayerName`, `/tp p1 p2` (mod/admin), `/tp spawn`, and `/tp coords`; every teleport is saved to `world_db` after a five-second warning and disconnect, so the player rejoins at the destination. |
 | `server_tp_test` | Standalone debugging mod: `/tp test` uses the server-native teleport method to move the command sender 10 tiles right and 5 tiles up, without disconnecting. Load this instead of `teleportation` while testing. |
 | `freight_car_patch` / `portal_chest_patch` | Fixes or modifies item behaviour to prevent crashes or exploits. |
