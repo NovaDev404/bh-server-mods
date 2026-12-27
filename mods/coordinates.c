@@ -1,8 +1,7 @@
 /*
  * Coordinates mod
  *
- * Adds /coords and exposes the last captured coordinate to Teleportation
- * through BH_Coordinates_GetLast().
+ * Adds /coords to display the calling player's active Blockhead coordinates.
  */
 
 #define _GNU_SOURCE
@@ -13,8 +12,6 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
-#include <fcntl.h>
-#include <sys/file.h>
 #include <pthread.h>
 #include <dlfcn.h>
 #include <objc/runtime.h>
@@ -24,7 +21,6 @@
 typedef void (*COORDS_CommandIMP)(id, SEL, id, id);
 typedef void (*COORDS_ChatIMP)(id, SEL, id, unsigned char, id);
 typedef id (*COORDS_ObjectGetterIMP)(id, SEL);
-typedef id (*COORDS_ObjectArgIMP)(id, SEL, id);
 typedef unsigned long (*COORDS_CountIMP)(id, SEL);
 typedef id (*COORDS_ObjectAtIndexIMP)(id, SEL, unsigned long);
 typedef unsigned char (*COORDS_EqualIMP)(id, SEL, id);
@@ -33,6 +29,7 @@ typedef const char *(*COORDS_UTF8IMP)(id, SEL);
 typedef id (*COORDS_AllocIMP)(id, SEL);
 typedef id (*COORDS_InitIMP)(id, SEL);
 typedef void (*COORDS_DrainIMP)(id, SEL);
+typedef unsigned char (*COORDS_BoolGetterIMP)(id, SEL);
 
 static COORDS_CommandIMP COORDS_RealCommand = NULL;
 static COORDS_ChatIMP COORDS_RealChat = NULL;
@@ -102,15 +99,6 @@ static bool COORDS_StringEquals(id left, id right) {
     return imp && ((COORDS_EqualIMP)imp)(left, sel, right) != 0;
 }
 
-static int COORDS_StringCompare(id left, id right) {
-    if (!left || !right) return 1;
-    SEL sel = sel_registerName("caseInsensitiveCompare:");
-    IMP imp = objc_msg_lookup(left, sel);
-    if (!imp) return 1;
-    long (*compare)(id, SEL, id) = (long (*)(id, SEL, id))imp;
-    return (int)compare(left, sel, right);
-}
-
 static id COORDS_GetWorld(id server) {
     return COORDS_ObjectIvar(server, "world");
 }
@@ -118,6 +106,17 @@ static id COORDS_GetWorld(id server) {
 static id COORDS_GetDynamicWorld(id server) {
     id world = COORDS_GetWorld(server);
     return COORDS_ObjectIvar(world, "dynamicWorld");
+}
+
+static bool COORDS_IsActiveBlockhead(id blockhead) {
+    if (!blockhead) return false;
+
+    SEL sel = sel_registerName("isCurrentlyActiveBlockheadAccordingToNetData");
+    Method method = class_getInstanceMethod(object_getClass(blockhead), sel);
+    if (!method) return false;
+
+    IMP imp = method_getImplementation(method);
+    return imp && ((COORDS_BoolGetterIMP)imp)(blockhead, sel) != 0;
 }
 
 static id COORDS_FindBlockheadByClientID(id dynamicWorld, id clientID) {
@@ -137,117 +136,16 @@ static id COORDS_FindBlockheadByClientID(id dynamicWorld, id clientID) {
 
     for (unsigned long i = 0; i < count; i++) {
         id blockhead = ((COORDS_ObjectAtIndexIMP)indexImp)(list, indexSel, i);
+        if (!blockhead) continue;
+
         id blockheadID = COORDS_ObjectIvar(blockhead, "clientID");
         if (!COORDS_StringEquals(blockheadID, clientID)) continue;
 
         if (!firstMatch) firstMatch = blockhead;
-        Ivar activeIvar = class_getInstanceVariable(object_getClass(blockhead),
-                                                     "isCurrentlyActiveBlockheadAccordingToNetData");
-        if (activeIvar) {
-            unsigned char active = *((unsigned char *)blockhead + ivar_getOffset(activeIvar));
-            if (active) return blockhead;
-        }
+        if (COORDS_IsActiveBlockhead(blockhead)) return blockhead;
     }
 
     return firstMatch;
-}
-
-static id COORDS_FindBlockheadByName(id dynamicWorld, const char *name) {
-    if (!dynamicWorld || !name || !*name) return nil;
-    id list = COORDS_ObjectIvar(dynamicWorld, "netBlockheads");
-    if (!list) return nil;
-
-    id wanted = COORDS_String(name);
-    if (!wanted) return nil;
-
-    SEL countSel = sel_registerName("count");
-    SEL indexSel = sel_registerName("objectAtIndex:");
-    IMP countImp = objc_msg_lookup(list, countSel);
-    IMP indexImp = objc_msg_lookup(list, indexSel);
-    if (!countImp || !indexImp) return nil;
-
-    unsigned long count = ((COORDS_CountIMP)countImp)(list, countSel);
-    id firstMatch = nil;
-
-    for (unsigned long i = 0; i < count; i++) {
-        id blockhead = ((COORDS_ObjectAtIndexIMP)indexImp)(list, indexSel, i);
-        id playerName = COORDS_ObjectIvar(blockhead, "clientName");
-        if (COORDS_StringCompare(playerName, wanted) != 0) continue;
-
-        if (!firstMatch) firstMatch = blockhead;
-        Ivar activeIvar = class_getInstanceVariable(object_getClass(blockhead),
-                                                     "isCurrentlyActiveBlockheadAccordingToNetData");
-        if (activeIvar) {
-            unsigned char active = *((unsigned char *)blockhead + ivar_getOffset(activeIvar));
-            if (active) return blockhead;
-        }
-    }
-
-    return firstMatch;
-}
-
-static id COORDS_PlayerNameForID(id server, id clientID) {
-    if (!server || !clientID) return nil;
-    SEL sel = sel_registerName("playerNameForPlayerWithIDIncludingOldPlayers:");
-    Method method = class_getInstanceMethod(object_getClass(server), sel);
-    if (!method) return nil;
-    return ((COORDS_ObjectArgIMP)method_getImplementation(method))(server, sel, clientID);
-}
-
-static void COORDS_CachePath(char *path, size_t size) {
-    snprintf(path, size, "/tmp/blockheads_server171_coords_%ld.txt", (long)getpid());
-}
-
-static void COORDS_SaveLast(const char *playerName, int32_t x, int32_t y) {
-    if (!playerName || !*playerName || strchr(playerName, '|') ||
-        strchr(playerName, '\n') || strchr(playerName, '\r')) return;
-
-    char path[128];
-    COORDS_CachePath(path, sizeof(path));
-    FILE *file = fopen(path, "a+");
-    if (!file) return;
-
-    int fd = fileno(file);
-    if (flock(fd, LOCK_EX) == 0) {
-        fseek(file, 0, SEEK_END);
-        fprintf(file, "%s|%d|%d\n", playerName, (int)x, (int)y);
-        fflush(file);
-        (void)flock(fd, LOCK_UN);
-    }
-    fclose(file);
-}
-
-/*
- * Shared optional API used by teleportation.c.
- * Returns 1 when a saved coordinate exists, otherwise 0.
- */
-__attribute__((visibility("default")))
-int BH_Coordinates_GetLast(const char *playerName, int32_t *x, int32_t *y) {
-    if (!playerName || !*playerName || !x || !y) return 0;
-
-    char path[128];
-    COORDS_CachePath(path, sizeof(path));
-    FILE *file = fopen(path, "r");
-    if (!file) return 0;
-
-    int found = 0;
-    char line[256];
-    if (flock(fileno(file), LOCK_SH) == 0) {
-        while (fgets(line, sizeof(line), file)) {
-            char storedName[128];
-            int storedX, storedY;
-            if (sscanf(line, "%127[^|]|%d|%d", storedName, &storedX, &storedY) != 3)
-                continue;
-            if (strcasecmp(storedName, playerName) == 0) {
-                *x = (int32_t)storedX;
-                *y = (int32_t)storedY;
-                found = 1;
-            }
-        }
-        (void)flock(fileno(file), LOCK_UN);
-    }
-    fclose(file);
-    return found;
 }
 
 static void COORDS_SendMessage(id server, const char *message) {
@@ -279,11 +177,6 @@ static void COORDS_HandleCommand(id self, SEL command, id commandString, id clie
 
     id dynamicWorld = COORDS_GetDynamicWorld(self);
     id blockhead = COORDS_FindBlockheadByClientID(dynamicWorld, clientID);
-    id playerNameObject = COORDS_PlayerNameForID(self, clientID);
-    if (!blockhead && playerNameObject) {
-        const char *alias = COORDS_UTF8(playerNameObject);
-        blockhead = COORDS_FindBlockheadByName(dynamicWorld, alias);
-    }
 
     bool hasPosition = false;
     uint64_t packed = COORDS_UInt64Ivar(blockhead, "pos", &hasPosition);
@@ -296,16 +189,9 @@ static void COORDS_HandleCommand(id self, SEL command, id commandString, id clie
     int32_t x = (int32_t)(uint32_t)(packed & UINT64_C(0xffffffff));
     int32_t y = (int32_t)(uint32_t)(packed >> 32);
 
-    id nameObject = COORDS_ObjectIvar(blockhead, "clientName");
-    const char *name = COORDS_UTF8(nameObject);
-    if (name) COORDS_SaveLast(name, x, y);
-
-    char message[256];
-    if (name && *name) {
-        snprintf(message, sizeof(message), "[Coords] %s: %d, %d", name, (int)x, (int)y);
-    } else {
-        snprintf(message, sizeof(message), "[Coords] %d, %d", (int)x, (int)y);
-    }
+    char message[160];
+    snprintf(message, sizeof(message), "[Coords] Your coordinates: %d, %d",
+             (int)x, (int)y);
     COORDS_SendMessage(self, message);
     COORDS_DrainPool(pool);
 }
