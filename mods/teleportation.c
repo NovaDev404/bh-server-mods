@@ -2139,10 +2139,6 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
     } else if (count == 2) {
         blockheadName = args[0];
         destinationName = args[1];
-    } else if (count == 3) {
-        ownerName = args[0];
-        blockheadName = args[1];
-        destinationName = args[2];
     } else {
         TP_ShowUsage(self);
         TP_DrainPool(pool);
