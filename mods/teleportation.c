@@ -2110,11 +2110,22 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
      *   /tp BlockheadName destination
      *   /tp Username BlockheadName destination
      */
-    if (count == 3 &&
-        TP_ParseCoordinate(args[1], &x) &&
-        TP_ParseCoordinate(args[2], &y)) {
-        blockheadName = args[0];
-        hasCoordinates = true;
+    if (count == 3) {
+        bool secondIsCoordinate = TP_ParseCoordinate(args[1], &x);
+        bool thirdIsCoordinate = TP_ParseCoordinate(args[2], &y);
+        if (secondIsCoordinate || thirdIsCoordinate) {
+            if (!secondIsCoordinate || !thirdIsCoordinate) {
+                TP_ShowUsage(self);
+                TP_DrainPool(pool);
+                return;
+            }
+            blockheadName = args[0];
+            hasCoordinates = true;
+        } else {
+            ownerName = args[0];
+            blockheadName = args[1];
+            destinationName = args[2];
+        }
     } else if (count == 4) {
         if (!TP_ParseCoordinate(args[2], &x) ||
             !TP_ParseCoordinate(args[3], &y)) {
