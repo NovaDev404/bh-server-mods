@@ -35,9 +35,8 @@ static COORDS_CommandIMP COORDS_RealCommand = NULL;
 static COORDS_ChatIMP COORDS_RealChat = NULL;
 
 /*
- * Teleportation uses this marker only to verify that the Coordinates mod is
- * loaded before accepting direct numeric destinations. No coordinate data is
- * exposed through this API.
+ * Teleportation and WorldEdit use this marker only to verify that the
+ * Coordinates mod is loaded. No coordinate data is exposed through this API.
  */
 __attribute__((visibility("default")))
 int BH_Coordinates_IsEnabled(void) {
