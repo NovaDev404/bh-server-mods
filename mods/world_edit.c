@@ -160,7 +160,6 @@ static void WE_Chat(const char* fmt, ...) {
     vsnprintf(buffer, sizeof(buffer), fmt, args);
     va_end(args);
 
-    fprintf(stderr, "%s\n", buffer);
     if (!WE_U_Server || !WE_U_Real_Chat || !WE_U_MessageClient) return;
 
     id recipients = WE_RecipientsForClient(WE_U_MessageClient);
