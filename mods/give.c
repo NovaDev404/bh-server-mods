@@ -657,6 +657,9 @@ static void *GIVE_Install(void *unused) {
     Class dynamicWorldClass = objc_getClass(GIVE_DYNAMIC_WORLD_CLASS);
 
     bool itemNameHelperAvailable = GIVE_InstallItemTypeNameHelper();
+    fprintf(stderr, "[Give] Native item-name lookup: %s.\n",
+            itemNameHelperAvailable ? "ACTIVE (1-1105)" :
+            "UNAVAILABLE; named items disabled");
     if (!serverClass || !dynamicWorldClass) {
         fprintf(stderr,
             "[Give] BHServer or DynamicWorld class not found.\n");
