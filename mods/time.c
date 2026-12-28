@@ -128,47 +128,46 @@ static bool TIME_IsModeratorOrAdmin(id server, id clientID) {
     return false;
 }
 
-static bool TIME_GetFraction(id world, double *fraction) {
-    if (!world || !fraction) return false;
+/*
+ * The supplied server binary advances World.worldTime and derives its
+ * day/night cycle from worldTime / 900.0. timeOfDayFraction is only a
+ * separate float value, not the running world clock.
+ */
+#define TIME_DAY_DURATION_SECONDS 900.0
 
-    Ivar ivar = class_getInstanceVariable(object_getClass(world), "timeOfDayFraction");
+static bool TIME_ReadWorldTime(id world, double *worldTime) {
+    if (!world || !worldTime) return false;
+
+    Ivar ivar = class_getInstanceVariable(object_getClass(world), "worldTime");
     if (!ivar) return false;
 
     const char *encoding = ivar_getTypeEncoding(ivar);
     if (!encoding) return false;
-
-    /* Ignore Objective-C type qualifiers, if present. */
     while (*encoding && strchr("rnNoORV", *encoding)) encoding++;
 
-    const void *address = (const char *)world + ivar_getOffset(ivar);
-    if (*encoding == 'f') {
-        float value = 0.0f;
-        memcpy(&value, address, sizeof(value));
-        *fraction = (double)value;
-    } else if (*encoding == 'd') {
-        double value = 0.0;
-        memcpy(&value, address, sizeof(value));
-        *fraction = value;
-    } else {
-        fprintf(stderr, "[Time] Unsupported World.timeOfDayFraction type: %s\n",
+    if (*encoding != 'd') {
+        fprintf(stderr, "[Time] Expected World.worldTime to be a double, got: %s\\n",
                 ivar_getTypeEncoding(ivar));
         return false;
     }
 
-    return isfinite(*fraction) && *fraction >= 0.0 && *fraction < 1.0;
+    memcpy(worldTime, (const char *)world + ivar_getOffset(ivar), sizeof(*worldTime));
+    return isfinite(*worldTime);
 }
 
-static bool TIME_SetFraction(id world, double fraction) {
-    if (!world || !isfinite(fraction) || fraction < 0.0 || fraction >= 1.0) {
-        return false;
-    }
+static double TIME_DayFraction(double worldTime) {
+    double elapsed = fmod(worldTime, TIME_DAY_DURATION_SECONDS);
+    if (elapsed < 0.0) elapsed += TIME_DAY_DURATION_SECONDS;
+    return elapsed / TIME_DAY_DURATION_SECONDS;
+}
 
+static bool TIME_SetCachedDayFraction(id world, double fraction) {
+    /* Keep the separate float cache in sync for code that reads it directly. */
     Ivar ivar = class_getInstanceVariable(object_getClass(world), "timeOfDayFraction");
-    if (!ivar) return false;
+    if (!ivar) return true;
 
     const char *encoding = ivar_getTypeEncoding(ivar);
-    if (!encoding) return false;
-
+    if (!encoding) return true;
     while (*encoding && strchr("rnNoORV", *encoding)) encoding++;
 
     void *address = (char *)world + ivar_getOffset(ivar);
@@ -177,22 +176,47 @@ static bool TIME_SetFraction(id world, double fraction) {
         memcpy(address, &value, sizeof(value));
     } else if (*encoding == 'd') {
         memcpy(address, &fraction, sizeof(fraction));
-    } else {
-        fprintf(stderr, "[Time] Unsupported World.timeOfDayFraction type: %s\n",
+    }
+
+    return true;
+}
+
+static bool TIME_SetWorldTime(id world, int hours, int minutes) {
+    if (!world || hours < 0 || hours > 23 || minutes < 0 || minutes > 59) {
+        return false;
+    }
+
+    Ivar ivar = class_getInstanceVariable(object_getClass(world), "worldTime");
+    if (!ivar) return false;
+
+    const char *encoding = ivar_getTypeEncoding(ivar);
+    if (!encoding) return false;
+    while (*encoding && strchr("rnNoORV", *encoding)) encoding++;
+    if (*encoding != 'd') {
+        fprintf(stderr, "[Time] Expected World.worldTime to be a double, got: %s\\n",
                 ivar_getTypeEncoding(ivar));
         return false;
     }
 
-    /*
-     * The binary exposes a World.saveTime selector. Call it when available so
-     * the changed clock is persisted using the game's own save routine.
-     */
-    SEL saveSel = sel_registerName("saveTime");
-    Method saveMethod = class_getInstanceMethod(object_getClass(world), saveSel);
-    if (saveMethod && method_getNumberOfArguments(saveMethod) == 2) {
-        ((TIME_VoidIMP)method_getImplementation(saveMethod))(world, saveSel);
-    }
+    double currentWorldTime = 0.0;
+    if (!TIME_ReadWorldTime(world, &currentWorldTime)) return false;
 
+    /*
+     * Keep the elapsed day count intact. Only replace the current day's
+     * position in the 900-second cycle, avoiding a reset of world age.
+     */
+    double dayNumber = floor(currentWorldTime / TIME_DAY_DURATION_SECONDS);
+    double fraction = ((double)(hours * 60 + minutes)) / 1440.0;
+    double updatedWorldTime =
+        dayNumber * TIME_DAY_DURATION_SECONDS +
+        fraction * TIME_DAY_DURATION_SECONDS;
+
+    if (!isfinite(updatedWorldTime)) return false;
+
+    memcpy((char *)world + ivar_getOffset(ivar),
+           &updatedWorldTime, sizeof(updatedWorldTime));
+
+    TIME_SetCachedDayFraction(world, fraction);
     return true;
 }
 
@@ -270,13 +294,14 @@ static void TIME_HandleCommand(id self, SEL command, id commandString, id client
     }
 
     if (*argument == '\0') {
-        double fraction = 0.0;
-        if (!TIME_GetFraction(world, &fraction)) {
+        double worldTime = 0.0;
+        if (!TIME_ReadWorldTime(world, &worldTime)) {
             TIME_SendMessage(self, "[Time] Could not read the world's time.");
             TIME_DrainPool(pool);
             return;
         }
 
+        double fraction = TIME_DayFraction(worldTime);
         int totalMinutes = (int)(fraction * 1440.0 + 0.5);
         if (totalMinutes >= 1440) totalMinutes = 0;
 
@@ -302,8 +327,7 @@ static void TIME_HandleCommand(id self, SEL command, id commandString, id client
         return;
     }
 
-    double fraction = ((double)(hours * 60 + minutes)) / 1440.0;
-    if (!TIME_SetFraction(world, fraction)) {
+    if (!TIME_SetWorldTime(world, hours, minutes)) {
         TIME_SendMessage(self, "[Time] Could not set the world's time.");
         TIME_DrainPool(pool);
         return;
