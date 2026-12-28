@@ -54,6 +54,7 @@ MODS_FILES=(
     "world_edit.c"
     "coordinates.c"
     "teleportation.c"
+    "give_test.c"
     "server_tp_test.c"
 )
 
