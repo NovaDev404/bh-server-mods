@@ -87,9 +87,6 @@ static void PlayerLimit_LoadWorldHook(id self, SEL command,
     }
 
     int configuredLimit = PlayerLimit_ReadConfiguredLimit();
-    fprintf(stderr,
-            "[PLAYER-LIMIT] Applying %d players (binary requested %d).\n",
-            configuredLimit, maxPlayers);
 
     PlayerLimit_OriginalLoadWorld(self, command, saveDict, saveID, port,
                                    configuredLimit, saveDelay,
@@ -133,9 +130,6 @@ static int PlayerLimit_PatchFullCheck(Class serverClass) {
             return 0;
         }
 
-        fprintf(stderr,
-                "[PLAYER-LIMIT] Raised BHServer's hard-coded limit from 32 to %d.\n",
-                PLAYER_LIMIT_MAX);
         return 1;
     }
 
@@ -178,9 +172,6 @@ static int PlayerLimit_PatchENetPeerCount(Class matchClass) {
             return 0;
         }
 
-        fprintf(stderr,
-                "[PLAYER-LIMIT] Raised ENet peer allocation from 32 to %d.\n",
-                PLAYER_LIMIT_MAX);
         return 1;
     }
 
@@ -202,9 +193,6 @@ static int PlayerLimit_InstallLoadWorldHook(Class delegateClass) {
     PlayerLimit_OriginalLoadWorld = (PlayerLimit_LoadWorldIMP)current;
     method_setImplementation(method, (IMP)PlayerLimit_LoadWorldHook);
 
-    fprintf(stderr,
-            "[PLAYER-LIMIT] World-load hook installed; default is %d (BH_MAX_PLAYERS overrides it).\n",
-            PLAYER_LIMIT_DEFAULT);
     return 1;
 }
 
