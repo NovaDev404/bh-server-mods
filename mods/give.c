@@ -2,13 +2,15 @@
  * Give mod
  *
  * Commands:
- *   /give <itemId>
- *   /give <itemName>
+ *   /give <itemId|itemName> [amount]
  *
- * Drops one item at the issuing player's active Blockhead position.
- * Numeric IDs are passed directly to the game (0-65535); common building and
- * material names are resolved through the game's ItemType name helper when
- * exported by the server, with a compatibility fallback table.
+ * Drops the requested number of items at the issuing player's active
+ * Blockhead position. Amount defaults to 1 and is limited to 99.
+ *
+ * Item names are resolved through the inspected server binary's local
+ * NSStringFromItemType(ItemType) helper, with a compatibility table if the
+ * exact executable cannot be verified. Numeric IDs are passed to the game
+ * directly after basic range validation.
  *
  * Native DynamicWorld selector and ABI were inspected in blockheads_server171:
  *   createFreeBlockAtPosition:ofType:dataA:dataB:subItems:
@@ -424,8 +426,14 @@ static bool GIVE_ResolveItem(
         }
 
         int resolved = (int)parsed;
-        *itemType = resolved;
-        if (displayName) {
+
+        if (GIVE_ItemTypeName) {
+            if (resolved < 1 || resolved > GIVE_MAX_ITEM_TYPE) return false;
+
+            const char *nativeName = GIVE_NameForItemType(resolved);
+            if (!nativeName) return false;
+            if (displayName) *displayName = nativeName;
+        } else if (displayName) {
             *displayName = NULL;
             const size_t count = sizeof(GIVE_Items) / sizeof(GIVE_Items[0]);
             for (size_t i = 0; i < count; i++) {
@@ -435,6 +443,8 @@ static bool GIVE_ResolveItem(
                 }
             }
         }
+
+        *itemType = resolved;
         return true;
     }
 
