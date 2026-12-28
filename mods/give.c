@@ -5,9 +5,9 @@
  *   /give <itemId>
  *   /give <itemName>
  *
- * Drops one supported building/material item at the issuing player's active
- * Blockhead position. Both names and numeric IDs are resolved through the
- * same explicit allowlist.
+ * Drops one item at the issuing player's active Blockhead position.
+ * Numeric IDs are passed directly to the game (0-65535); common building and
+ * material names are resolved through the name table below.
  *
  * Native DynamicWorld selector and ABI were inspected in blockheads_server171:
  *   createFreeBlockAtPosition:ofType:dataA:dataB:subItems:
