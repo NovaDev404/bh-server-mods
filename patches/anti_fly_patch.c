@@ -107,7 +107,6 @@ static ZAF_PlayerInfo* ZAF_GetPlayer(const char* idStr) {
             ZAF_tracker[i].kick_cooldown = 0.0f;
             ZAF_tracker[i].seen_timer = 0.0f;
             ZAF_tracker[i].active = true;
-            printf("[Anti-Fly] New Player Detected: %s (Grace: %.1fs)\n", idStr, ZAF_GRACE_TIME);
             return &ZAF_tracker[i];
         }
     }
@@ -175,7 +174,7 @@ static void ZAF_Hook_GC_Update(id self, SEL _cmd, float dt, float accDt) {
 
     if (!ZAF_Global_BHServer && ZAF_off_bhServer != 0) {
         ZAF_Global_BHServer = *(id*)((char*)self + ZAF_off_bhServer);
-        if (ZAF_Global_BHServer) printf("[Anti-Fly] Server Core Hooked.\n");
+        (void)ZAF_Global_BHServer;
     }
 
     // Cleanup disconnected players
@@ -245,7 +244,7 @@ static void ZAF_Hook_BH_Update(id self, SEL _cmd, float dt, float accDt, bool is
 // =============================================================
 static void* ZAF_install_thread(void* arg) {
     sleep(2);
-    printf("[Anti-Fly] Loading Blockheads Anti-Fly v1.0...\n");
+    bool commandHookActive = false;
 
     ZAF_objc_getClass = dlsym(RTLD_DEFAULT, "objc_getClass");
     ZAF_sel_registerName = dlsym(RTLD_DEFAULT, "sel_registerName");
@@ -305,7 +304,7 @@ static void* ZAF_install_thread(void* arg) {
             if (mCmd) {
                 ZAF_orig_Srv_HandleCmd = ZAF_method_getImplementation(mCmd);
                 ZAF_method_setImplementation(mCmd, (ZAF_IMP)ZAF_Hook_Srv_HandleCmd);
-                printf("[Anti-Fly] In-Game Command Hook Active.\n");
+                commandHookActive = true;
             } else {
                 printf("[Anti-Fly] Command method not found.\n");
             }
@@ -335,7 +334,8 @@ static void* ZAF_install_thread(void* arg) {
             ZAF_orig_BH_update = ZAF_method_getImplementation(mUpd);
             ZAF_method_setImplementation(mUpd, (ZAF_IMP)ZAF_Hook_BH_Update);
             ZAF_ready = true;
-            printf("[Anti-Fly] v1.0 Ready. Waiting for players.\n");
+            printf("[Anti-Fly] Ready: command hook=%s; player-update hook=ACTIVE.\\n",
+                   commandHookActive ? "ACTIVE" : "UNAVAILABLE");
         }
     }
 
