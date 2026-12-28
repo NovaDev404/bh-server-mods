@@ -4,21 +4,26 @@
  * Test command:
  *   /give test
  *
- * Attempts to create one Dirt inventory item (InventoryItem type 1048)
- * and insert it into the issuing player's active Blockhead using the
- * game's native addItemToInventory: method.
+ * Drops one Dirt item at the issuing player's active Blockhead position.
+ * The native DynamicWorld selector and Objective-C ABI were inspected in
+ * blockheads_server171:
  *
- * This is intentionally a test-only command. It does not support giving
- * items to other players or arbitrary item IDs.
+ *   createFreeBlockAtPosition:ofType:dataA:dataB:subItems:
+ *     dynamicObjectSaveDict:hovers:playSound:priorityBlockhead:
+ *
+ *   v68@0:8{?=ii}16i24S28S32@36@44C52i56@60
+ *
+ * Dirt's inventory/free-block item type is 1048 (world block ID 6 maps to it
+ * in chest_dupe_plus_any_item.c).
  */
 
 #define _GNU_SOURCE
 #include <stdio.h>
-#include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
 #include <strings.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <dlfcn.h>
@@ -31,21 +36,42 @@
 #endif
 
 #define GIVE_SERVER_CLASS "BHServer"
-#define GIVE_ITEM_CLASS "InventoryItem"
-#define GIVE_DIRT_ITEM_ID 1048
+#define GIVE_DYNAMIC_WORLD_CLASS "DynamicWorld"
+#define GIVE_DIRT_ITEM_TYPE 1048
+
+typedef struct {
+    int32_t x;
+    int32_t y;
+} GIVE_Position;
 
 typedef void (*GIVE_CommandIMP)(id, SEL, id, id);
 typedef void (*GIVE_ChatIMP)(id, SEL, id, unsigned char, id);
 typedef id (*GIVE_StringFactoryIMP)(id, SEL, const char *);
 typedef const char *(*GIVE_UTF8IMP)(id, SEL);
-typedef id (*GIVE_AllocIMP)(id, SEL);
-typedef id (*GIVE_InitItemIMP)(id, SEL, int, uint16_t, uint16_t, id, id);
-typedef void (*GIVE_ReleaseIMP)(id, SEL);
 typedef unsigned long (*GIVE_CountIMP)(id, SEL);
 typedef id (*GIVE_ObjectAtIndexIMP)(id, SEL, unsigned long);
 typedef unsigned char (*GIVE_EqualIMP)(id, SEL, id);
 typedef unsigned char (*GIVE_BoolGetterIMP)(id, SEL);
+typedef id (*GIVE_AllocIMP)(id, SEL);
+typedef id (*GIVE_InitIMP)(id, SEL);
 typedef void (*GIVE_DrainIMP)(id, SEL);
+
+/*
+ * Matches the executable's method encoding exactly:
+ * v68@0:8{?=ii}16i24S28S32@36@44C52i56@60
+ */
+typedef void (*GIVE_CreateFreeBlockIMP)(
+    id, SEL,
+    GIVE_Position,       /* position: { int32_t x, int32_t y } */
+    int,                 /* ofType */
+    uint16_t,            /* dataA */
+    uint16_t,            /* dataB */
+    id,                  /* subItems */
+    id,                  /* dynamicObjectSaveDict */
+    unsigned char,       /* hovers */
+    int,                 /* playSound */
+    id                   /* priorityBlockhead */
+);
 
 static GIVE_CommandIMP GIVE_RealCommand = NULL;
 static GIVE_ChatIMP GIVE_RealChat = NULL;
@@ -57,12 +83,13 @@ static id GIVE_CreatePool(void) {
     SEL allocSel = sel_registerName("alloc");
     IMP allocImp = objc_msg_lookup((id)cls, allocSel);
     if (!allocImp) return nil;
+
     id pool = ((GIVE_AllocIMP)allocImp)((id)cls, allocSel);
     if (!pool) return nil;
 
     SEL initSel = sel_registerName("init");
     IMP initImp = objc_msg_lookup(pool, initSel);
-    return initImp ? ((id (*)(id, SEL))initImp)(pool, initSel) : pool;
+    return initImp ? ((GIVE_InitIMP)initImp)(pool, initSel) : pool;
 }
 
 static void GIVE_DrainPool(id pool) {
@@ -74,8 +101,10 @@ static void GIVE_DrainPool(id pool) {
 
 static id GIVE_String(const char *text) {
     if (!text) return nil;
+
     Class cls = objc_getClass("NSString");
     if (!cls) return nil;
+
     SEL sel = sel_registerName("stringWithUTF8String:");
     IMP imp = objc_msg_lookup((id)cls, sel);
     return imp ? ((GIVE_StringFactoryIMP)imp)((id)cls, sel, text) : nil;
@@ -83,6 +112,7 @@ static id GIVE_String(const char *text) {
 
 static const char *GIVE_UTF8(id value) {
     if (!value) return NULL;
+
     SEL sel = sel_registerName("UTF8String");
     IMP imp = objc_msg_lookup(value, sel);
     return imp ? ((GIVE_UTF8IMP)imp)(value, sel) : NULL;
@@ -90,6 +120,7 @@ static const char *GIVE_UTF8(id value) {
 
 static id GIVE_ObjectIvar(id object, const char *name) {
     if (!object || !name) return nil;
+
     Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
     if (!ivar) return nil;
 
@@ -98,35 +129,47 @@ static id GIVE_ObjectIvar(id object, const char *name) {
     return value;
 }
 
+static bool GIVE_UInt64Ivar(id object, const char *name, uint64_t *value) {
+    if (!object || !name || !value) return false;
+
+    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+    if (!ivar) return false;
+
+    memcpy(value, (char *)object + ivar_getOffset(ivar), sizeof(*value));
+    return true;
+}
+
 static bool GIVE_StringEquals(id left, id right) {
     if (!left || !right) return false;
+
     SEL sel = sel_registerName("isEqualToString:");
     IMP imp = objc_msg_lookup(left, sel);
     return imp && ((GIVE_EqualIMP)imp)(left, sel, right) != 0;
 }
 
 static void GIVE_SendMessage(id server, const char *message) {
-    if (!server || !message) return;
+    if (!server || !message || !GIVE_RealChat) return;
 
     id text = GIVE_String(message);
     if (!text) return;
 
-    SEL sel = sel_registerName(
-        "sendChatMessage:displayNotification:sendToClients:"
+    GIVE_RealChat(
+        server,
+        sel_registerName("sendChatMessage:displayNotification:sendToClients:"),
+        text,
+        1,
+        nil
     );
-    IMP imp = objc_msg_lookup(server, sel);
-    if (imp && GIVE_RealChat) {
-        GIVE_RealChat(server, sel, text, 1, nil);
-    } else if (imp) {
-        ((GIVE_ChatIMP)imp)(server, sel, text, 1, nil);
-    }
 }
 
-static id GIVE_FindActiveBlockhead(id server, id clientID) {
-    if (!server || !clientID) return nil;
-
+static id GIVE_GetDynamicWorld(id server) {
     id world = GIVE_ObjectIvar(server, "world");
-    id dynamicWorld = GIVE_ObjectIvar(world, "dynamicWorld");
+    return GIVE_ObjectIvar(world, "dynamicWorld");
+}
+
+static id GIVE_FindActiveBlockhead(id dynamicWorld, id clientID) {
+    if (!dynamicWorld || !clientID) return nil;
+
     id blockheads = GIVE_ObjectIvar(dynamicWorld, "netBlockheads");
     if (!blockheads) return nil;
 
@@ -165,160 +208,14 @@ static id GIVE_FindActiveBlockhead(id server, id clientID) {
     return nil;
 }
 
-static void GIVE_Release(id object) {
-    if (!object) return;
-    SEL sel = sel_registerName("release");
-    IMP imp = objc_msg_lookup(object, sel);
-    if (imp) ((GIVE_ReleaseIMP)imp)(object, sel);
-}
+static bool GIVE_ValidateDropMethod(Method method) {
+    if (!method || method_getNumberOfArguments(method) != 11) return false;
 
-static id GIVE_CreateDirtItem(void) {
-    Class itemClass = objc_getClass(GIVE_ITEM_CLASS);
-    if (!itemClass) return nil;
+    const char *encoding = method_getTypeEncoding(method);
+    const char *expected =
+        "v68@0:8{?=ii}16i24S28S32@36@44C52i56@60";
 
-    SEL allocSel = sel_registerName("alloc");
-    SEL initSel = sel_registerName(
-        "initWithType:dataA:dataB:subItems:dynamicObjectSaveDict:"
-    );
-
-    Method allocMethod = class_getClassMethod(itemClass, allocSel);
-    Method initMethod = class_getInstanceMethod(itemClass, initSel);
-    if (!allocMethod || !initMethod) return nil;
-
-    GIVE_AllocIMP allocImp =
-        (GIVE_AllocIMP)method_getImplementation(allocMethod);
-    GIVE_InitItemIMP initImp =
-        (GIVE_InitItemIMP)method_getImplementation(initMethod);
-    if (!allocImp || !initImp) return nil;
-
-    id item = allocImp((id)itemClass, allocSel);
-    if (!item) return nil;
-
-    id created = initImp(item, initSel, GIVE_DIRT_ITEM_ID, 0, 0, nil, nil);
-    if (!created) GIVE_Release(item);
-    return created;
-}
-
-static char GIVE_BaseType(const char *encoding) {
-    if (!encoding) return '\0';
-    while (*encoding &&
-           strchr("rnNoORV", *encoding) != NULL) {
-        encoding++;
-    }
-    return *encoding;
-}
-
-/*
- * Calls only the one-argument native selector and verifies its runtime
- * signature before invocation. Return types are handled according to their
- * encoded scalar type; unsupported signatures are not called.
- */
-static bool GIVE_InsertNative(id blockhead, id item,
-                              bool *hasResult, bool *accepted) {
-    if (hasResult) *hasResult = false;
-    if (accepted) *accepted = false;
-    if (!blockhead || !item) return false;
-
-    SEL sel = sel_registerName("addItemToInventory:");
-    Method method = class_getInstanceMethod(object_getClass(blockhead), sel);
-    if (!method) return false;
-
-    if (method_getNumberOfArguments(method) != 3) return false;
-
-    char *argType = method_copyArgumentType(method, 2);
-    char *returnType = method_copyReturnType(method);
-    char argBase = GIVE_BaseType(argType);
-    char returnBase = GIVE_BaseType(returnType);
-    free(argType);
-    free(returnType);
-
-    if (argBase != '@') return false;
-
-    IMP imp = method_getImplementation(method);
-    if (!imp) return false;
-
-    if (returnBase == 'v') {
-        ((void (*)(id, SEL, id))imp)(blockhead, sel, item);
-        return true;
-    }
-
-    if (!hasResult || !accepted) return false;
-
-    switch (returnBase) {
-        case 'B': {
-            _Bool result = ((_Bool (*)(id, SEL, id))imp)(
-                blockhead, sel, item
-            );
-            *hasResult = true;
-            *accepted = result != 0;
-            return true;
-        }
-        case 'c': {
-            signed char result = ((signed char (*)(id, SEL, id))imp)(
-                blockhead, sel, item
-            );
-            *hasResult = true;
-            *accepted = result != 0;
-            return true;
-        }
-        case 'C': {
-            unsigned char result = ((unsigned char (*)(id, SEL, id))imp)(
-                blockhead, sel, item
-            );
-            *hasResult = true;
-            *accepted = result != 0;
-            return true;
-        }
-        case 's': {
-            short result = ((short (*)(id, SEL, id))imp)(
-                blockhead, sel, item
-            );
-            *hasResult = true;
-            *accepted = result != 0;
-            return true;
-        }
-        case 'S': {
-            unsigned short result = ((unsigned short (*)(id, SEL, id))imp)(
-                blockhead, sel, item
-            );
-            *hasResult = true;
-            *accepted = result != 0;
-            return true;
-        }
-        case 'i': {
-            int result = ((int (*)(id, SEL, id))imp)(blockhead, sel, item);
-            *hasResult = true;
-            *accepted = result != 0;
-            return true;
-        }
-        case 'I': {
-            unsigned int result =
-                ((unsigned int (*)(id, SEL, id))imp)(blockhead, sel, item);
-            *hasResult = true;
-            *accepted = result != 0;
-            return true;
-        }
-        case 'l':
-        case 'q': {
-            long long result =
-                ((long long (*)(id, SEL, id))imp)(blockhead, sel, item);
-            *hasResult = true;
-            *accepted = result != 0;
-            return true;
-        }
-        case 'L':
-        case 'Q': {
-            unsigned long long result =
-                ((unsigned long long (*)(id, SEL, id))imp)(
-                    blockhead, sel, item
-                );
-            *hasResult = true;
-            *accepted = result != 0;
-            return true;
-        }
-        default:
-            return false;
-    }
+    return encoding && strcmp(encoding, expected) == 0;
 }
 
 static void GIVE_RunTest(id server, id clientID) {
@@ -328,42 +225,85 @@ static void GIVE_RunTest(id server, id clientID) {
         return;
     }
 
-    id blockhead = GIVE_FindActiveBlockhead(server, clientID);
+    id dynamicWorld = GIVE_GetDynamicWorld(server);
+    if (!dynamicWorld) {
+        GIVE_SendMessage(server,
+            "[GiveTest] The world's DynamicWorld is unavailable.");
+        return;
+    }
+
+    id blockhead = GIVE_FindActiveBlockhead(dynamicWorld, clientID);
     if (!blockhead) {
         GIVE_SendMessage(server,
-            "[GiveTest] Could not find your active Blockhead.");
+            "[GiveTest] Could not find your active online Blockhead.");
         return;
     }
 
-    id item = GIVE_CreateDirtItem();
-    if (!item) {
+    uint64_t packedPosition = 0;
+    if (!GIVE_UInt64Ivar(blockhead, "pos", &packedPosition)) {
         GIVE_SendMessage(server,
-            "[GiveTest] Could not create the Dirt inventory item.");
+            "[GiveTest] Could not read your active Blockhead's position.");
         return;
     }
 
-    bool hasResult = false;
-    bool accepted = false;
-    bool invoked = GIVE_InsertNative(
-        blockhead, item, &hasResult, &accepted
+    GIVE_Position position = {
+        .x = (int32_t)(uint32_t)(packedPosition & UINT64_C(0xffffffff)),
+        .y = (int32_t)(uint32_t)(packedPosition >> 32)
+    };
+
+    SEL spawnSel = sel_registerName(
+        "createFreeBlockAtPosition:ofType:dataA:dataB:subItems:"
+        "dynamicObjectSaveDict:hovers:playSound:priorityBlockhead:"
     );
 
-    GIVE_Release(item);
-
-    if (!invoked) {
+    Method spawnMethod = class_getInstanceMethod(
+        object_getClass(dynamicWorld), spawnSel
+    );
+    if (!GIVE_ValidateDropMethod(spawnMethod)) {
+        const char *actual = spawnMethod
+            ? method_getTypeEncoding(spawnMethod)
+            : "(selector not found)";
+        fprintf(stderr,
+            "[GiveTest] Refusing to call free-block method with unexpected "
+            "signature: %s\n", actual ? actual : "(unknown)");
         GIVE_SendMessage(server,
-            "[GiveTest] Native addItemToInventory: was unavailable or had an unsupported signature. Check server logs.");
+            "[GiveTest] Native drop method was missing or had an unexpected signature. Check server logs.");
         return;
     }
 
-    if (hasResult) {
-        GIVE_SendMessage(server, accepted
-            ? "[GiveTest] Native inventory method accepted the Dirt item."
-            : "[GiveTest] Native inventory method rejected the Dirt item (possibly full inventory).");
-    } else {
+    IMP rawImp = method_getImplementation(spawnMethod);
+    if (!rawImp) {
         GIVE_SendMessage(server,
-            "[GiveTest] Called native inventory insertion for Dirt. Check your inventory to confirm.");
+            "[GiveTest] Native drop method had no implementation.");
+        return;
     }
+
+    GIVE_CreateFreeBlockIMP spawn = (GIVE_CreateFreeBlockIMP)rawImp;
+
+    /*
+     * Dirt's item/free-block type is 1048.
+     * hovers=1 and playSound=0 match the existing item-spawner mod.
+     * priorityBlockhead associates the dropped item with this Blockhead.
+     */
+    spawn(
+        dynamicWorld,
+        spawnSel,
+        position,
+        GIVE_DIRT_ITEM_TYPE,
+        1,
+        0,
+        nil,
+        nil,
+        1,
+        0,
+        blockhead
+    );
+
+    char message[160];
+    snprintf(message, sizeof(message),
+        "[GiveTest] Attempted to drop one Dirt item at (%d, %d).",
+        position.x, position.y);
+    GIVE_SendMessage(server, message);
 }
 
 static void GIVE_HandleCommand(id self, SEL command,
@@ -399,10 +339,10 @@ static void *GIVE_Install(void *unused) {
     sleep(1);
 
     Class serverClass = objc_getClass(GIVE_SERVER_CLASS);
-    Class itemClass = objc_getClass(GIVE_ITEM_CLASS);
-    if (!serverClass || !itemClass) {
+    Class dynamicWorldClass = objc_getClass(GIVE_DYNAMIC_WORLD_CLASS);
+    if (!serverClass || !dynamicWorldClass) {
         fprintf(stderr,
-            "[GiveTest] BHServer or InventoryItem class not found.\n");
+            "[GiveTest] BHServer or DynamicWorld class not found.\n");
         return NULL;
     }
 
@@ -414,17 +354,21 @@ static void *GIVE_Install(void *unused) {
         GIVE_RealChat = (GIVE_ChatIMP)method_getImplementation(chatMethod);
     }
 
-    SEL itemAddSel = sel_registerName("addItemToInventory:");
-    Method addMethod = class_getInstanceMethod(
-        objc_getClass("Blockhead"), itemAddSel
+    SEL spawnSel = sel_registerName(
+        "createFreeBlockAtPosition:ofType:dataA:dataB:subItems:"
+        "dynamicObjectSaveDict:hovers:playSound:priorityBlockhead:"
     );
-    if (addMethod) {
-        const char *encoding = method_getTypeEncoding(addMethod);
-        fprintf(stderr, "[GiveTest] addItemToInventory: type: %s\n",
-                encoding ? encoding : "(unknown)");
-    } else {
+    Method spawnMethod = class_getInstanceMethod(dynamicWorldClass, spawnSel);
+    const char *encoding = spawnMethod
+        ? method_getTypeEncoding(spawnMethod)
+        : "(selector not found)";
+    fprintf(stderr, "[GiveTest] Native drop method type: %s\n",
+            encoding ? encoding : "(unknown)");
+
+    if (!GIVE_ValidateDropMethod(spawnMethod)) {
         fprintf(stderr,
-            "[GiveTest] Blockhead addItemToInventory: selector not found.\n");
+            "[GiveTest] Native drop method signature does not match the "
+            "inspected server binary; /give test will refuse to run.\n");
     }
 
     int lockFD = BH_CommandHookLock();
