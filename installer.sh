@@ -49,6 +49,7 @@ MODS_FILES=(
     "fill_chest_with_any_id.c"
     "mob_spawner.c"
     "pause_server_world.c"
+    "time.c"
     "place_banned_blocks.c"
     "spawn_any_tree.c"
     "world_edit.c"
