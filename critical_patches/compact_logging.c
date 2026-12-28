@@ -128,9 +128,20 @@ static char *Compact_CopyFormatted(const char *format,
     if (!result) return NULL;
 
     if (strcmp(format, "world") == 0) {
+        /* On-demand servers bind an offset port; BH_PUBLIC_PORT carries the
+         * port players actually connect to through the UDP proxy. */
+        unsigned long displayPort = number;
+        const char *publicPort = getenv("BH_PUBLIC_PORT");
+        if (publicPort) {
+            char *end = NULL;
+            unsigned long parsed = strtoul(publicPort, &end, 10);
+            if (end != publicPort && *end == '\0' && parsed > 0 && parsed <= 65535UL) {
+                displayPort = parsed;
+            }
+        }
         snprintf(result, capacity,
                  "World loading: \"%.*s\" (port=%lu, id=%.*s)",
-                 (int)aLength, a, number, (int)bLength, b);
+                 (int)aLength, a, displayPort, (int)bLength, b);
     } else if (strcmp(format, "settings") == 0) {
         snprintf(result, capacity,
                  "World configuration: size=%.*s expert_mode=%.*s",
