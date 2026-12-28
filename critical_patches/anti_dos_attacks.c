@@ -466,7 +466,7 @@ static int IronDome_Hook_ENetHostService(void *host,
             __sync_add_and_fetch(&IronDome_ExcessConnectCount, 1);
         if (count <= 3UL || count % 100UL == 0UL) {
             printf("[IronDome] Rejected excessive ENet connections from "
-                   "%u.%u.%u.%u (total=%lu).\\n",
+                   "%u.%u.%u.%u (total=%lu).\n",
                    b[0], b[1], b[2], b[3], count);
         }
     }
