@@ -169,13 +169,25 @@ static id GIVE_RecipientsForClient(id clientID) {
 
 static void GIVE_SendMessage(id server, id clientID, const char *message) {
     if (!message) return;
-    if (!server || !GIVE_RealChat) return;
+
+    /* Console commands have no client recipient, so log exactly once here. */
+    if (!clientID) {
+        fprintf(stderr, "%s\\n", message);
+        return;
+    }
+    if (!server || !GIVE_RealChat) {
+        fprintf(stderr, "[Give] Could not deliver command reply: chat method unavailable.\\n");
+        return;
+    }
 
     id recipients = GIVE_RecipientsForClient(clientID);
-    if (!recipients) return;
+    if (!recipients) {
+        fprintf(stderr, "[Give] Could not resolve private reply recipient.\\n");
+        return;
+    }
     id text = GIVE_String(message);
     if (!text) {
-        fprintf(stderr, "[Give] Could not create NSString for reply.\n");
+        fprintf(stderr, "[Give] Could not create NSString for reply.\\n");
         return;
     }
 
