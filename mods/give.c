@@ -7,10 +7,9 @@
  * Drops the requested number of items at the issuing player's active
  * Blockhead position. Amount defaults to 1 and is limited to 99.
  *
- * Item names are resolved through the inspected server binary's local
- * NSStringFromItemType(ItemType) helper, with a compatibility table if the
- * exact executable cannot be verified. Numeric IDs are passed to the game
- * directly after basic range validation.
+ * Item names are resolved only through the inspected server binary's
+ * native NSStringFromItemType(ItemType) helper. Numeric IDs are validated
+ * against this build's item range.
  *
  * Native DynamicWorld selector and ABI were inspected in blockheads_server171:
  *   createFreeBlockAtPosition:ofType:dataA:dataB:subItems:
@@ -51,69 +50,7 @@ typedef struct {
     int32_t y;
 } GIVE_Position;
 
-typedef struct {
-    const char *normalizedName;
-    const char *displayName;
-    int itemType;
-} GIVE_ItemDefinition;
-
-typedef void (*GIVE_CommandIMP)(id, SEL, id, id);
-typedef void (*GIVE_ChatIMP)(id, SEL, id, unsigned char, id);
-typedef id (*GIVE_StringFactoryIMP)(id, SEL, const char *);
-typedef const char *(*GIVE_UTF8IMP)(id, SEL);
-typedef unsigned long (*GIVE_CountIMP)(id, SEL);
-typedef id (*GIVE_ObjectAtIndexIMP)(id, SEL, unsigned long);
-typedef unsigned char (*GIVE_EqualIMP)(id, SEL, id);
-typedef unsigned char (*GIVE_BoolGetterIMP)(id, SEL);
-typedef id (*GIVE_AllocIMP)(id, SEL);
-typedef id (*GIVE_InitIMP)(id, SEL);
-typedef void (*GIVE_DrainIMP)(id, SEL);
-typedef id (*GIVE_ItemTypeNameIMP)(int);
-
-static GIVE_ItemTypeNameIMP GIVE_ItemTypeName = NULL;
-
-/*
- * Names are normalised to lowercase alphanumeric characters, so entries such
- * as "redbrick" also match "red brick", "red-brick", and "red_brick".
- *
- * The table provides convenient names for common building/material items.
- * Numeric item IDs are accepted directly from 0 through 65535.
- */
-static const GIVE_ItemDefinition GIVE_Items[] = {
-    { "stone", "Stone", 1024 },
-    { "dirt", "Dirt", 1048 },
-    { "water", "Water", 105 },
-    { "ice", "Ice", 1060 },
-    { "sand", "Sand", 1051 },
-    { "wood", "Wood", 1049 },
-    { "redbrick", "Red Brick", 1026 },
-    { "limestone", "Limestone", 1027 },
-    { "marble", "Marble", 1029 },
-    { "glass", "Glass", 1042 },
-    { "timecrystal", "Time Crystal", 11 },
-    { "sandstone", "Sandstone", 1035 },
-    { "redmarble", "Red Marble", 1037 },
-    { "portalbase", "Portal Base", 134 },
-    { "northpole", "North Pole", 1045 },
-    { "lapis", "Lapis", 1053 },
-    { "lapislazuli", "Lapis", 1053 },
-    { "woodenplatform", "Wooden Platform", 1057 },
-    { "platform", "Wooden Platform", 1057 },
-    { "compost", "Compost", 1062 },
-    { "basalt", "Basalt", 1063 },
-    { "copperblock", "Copper Block", 1066 },
-    { "tinblock", "Tin Block", 1067 },
-    { "bronzeblock", "Bronze Block", 1068 },
-    { "ironblock", "Iron Block", 1069 },
-    { "steelblock", "Steel Block", 1070 },
-    { "blackglass", "Black Glass", 1076 },
-    { "tradeportal", "Trade Portal", 210 },
-    { "platinumblock", "Platinum Block", 1089 },
-    { "titaniumblock", "Titanium Block", 1090 },
-    { "carbonfiberblock", "Carbon Fiber Block", 1091 },
-    { "carbonfibreblock", "Carbon Fiber Block", 1091 },
-    { "gravel", "Gravel", 1092 }
-};
+typedef id (*GIVE_ArrayWithObjectIMP)(id, SEL, id);
 
 static GIVE_CommandIMP GIVE_RealCommand = NULL;
 static GIVE_ChatIMP GIVE_RealChat = NULL;
@@ -206,13 +143,24 @@ static bool GIVE_StringEquals(id left, id right) {
     return imp && ((GIVE_EqualIMP)imp)(left, sel, right) != 0;
 }
 
-static void GIVE_SendMessage(id server, const char *message) {
-    if (!server || !message) return;
-    if (!GIVE_RealChat) {
-        fprintf(stderr, "[Give] Cannot send reply: server chat method was not captured.\n");
-        return;
-    }
+static id GIVE_RecipientsForClient(id clientID) {
+    if (!clientID) return nil;
+    Class arrayClass = objc_getClass("NSArray");
+    if (!arrayClass) return nil;
+    SEL sel = sel_registerName("arrayWithObject:");
+    Method method = class_getClassMethod(arrayClass, sel);
+    if (!method) return nil;
+    IMP imp = method_getImplementation(method);
+    return imp ? ((GIVE_ArrayWithObjectIMP)imp)((id)arrayClass, sel, clientID) : nil;
+}
 
+static void GIVE_SendMessage(id server, id clientID, const char *message) {
+    if (!message) return;
+    fprintf(stderr, "%s\n", message);
+    if (!server || !GIVE_RealChat) return;
+
+    id recipients = GIVE_RecipientsForClient(clientID);
+    if (!recipients) return;
     id text = GIVE_String(message);
     if (!text) {
         fprintf(stderr, "[Give] Could not create NSString for reply.\n");
@@ -224,7 +172,7 @@ static void GIVE_SendMessage(id server, const char *message) {
         sel_registerName("sendChatMessage:displayNotification:sendToClients:"),
         text,
         1,
-        nil
+        recipients
     );
 }
 
@@ -415,84 +363,40 @@ static bool GIVE_ResolveItem(
         char number[24];
         size_t length = (size_t)(end - argument);
         if (length == 0 || length >= sizeof(number)) return false;
-
         memcpy(number, argument, length);
         number[length] = '\0';
 
         char *parseEnd = NULL;
         long parsed = strtol(number, &parseEnd, 10);
-        if (!parseEnd || *parseEnd != '\0' || parsed < 0 || parsed > 65535) {
-            return false;
-        }
+        if (!parseEnd || *parseEnd != '\0' ||
+            parsed < 1 || parsed > GIVE_MAX_ITEM_TYPE) return false;
 
-        int resolved = (int)parsed;
-
-        if (GIVE_ItemTypeName) {
-            if (resolved < 1 || resolved > GIVE_MAX_ITEM_TYPE) return false;
-
-            const char *nativeName = GIVE_NameForItemType(resolved);
-            if (!nativeName) return false;
-            if (displayName) *displayName = nativeName;
-        } else if (displayName) {
-            *displayName = NULL;
-            const size_t count = sizeof(GIVE_Items) / sizeof(GIVE_Items[0]);
-            for (size_t i = 0; i < count; i++) {
-                if (GIVE_Items[i].itemType == resolved) {
-                    *displayName = GIVE_Items[i].displayName;
-                    break;
-                }
-            }
-        }
-
-        *itemType = resolved;
+        *itemType = (int)parsed;
+        if (displayName) *displayName = GIVE_NameForItemType(*itemType);
         return true;
     }
 
-    char name[GIVE_MAX_ITEM_NAME];
+    if (!GIVE_ItemTypeName) return false;
     char trimmed[GIVE_MAX_ITEM_NAME];
+    char wanted[GIVE_MAX_ITEM_NAME];
     size_t length = (size_t)(end - argument);
     if (length == 0 || length >= sizeof(trimmed)) return false;
-
     memcpy(trimmed, argument, length);
     trimmed[length] = '\0';
+    if (!GIVE_NormalizeName(trimmed, wanted, sizeof(wanted))) return false;
 
-    if (!GIVE_NormalizeName(trimmed, name, sizeof(name))) return false;
-
-    /*
-     * Resolve against the server's own NSStringFromItemType helper first.
-     * This enumerates the complete ItemType name mapping in this build.
-     */
-    if (GIVE_ItemTypeName) {
-        for (int candidate = 1; candidate <= GIVE_MAX_ITEM_TYPE; candidate++) {
-            const char *candidateName = GIVE_NameForItemType(candidate);
-            if (!candidateName) continue;
-
-            char candidateNormalized[GIVE_MAX_ITEM_NAME];
-            if (!GIVE_NormalizeName(
-                    candidateName,
-                    candidateNormalized,
-                    sizeof(candidateNormalized))) {
-                continue;
-            }
-
-            if (strcmp(name, candidateNormalized) == 0) {
-                *itemType = candidate;
-                if (displayName) *displayName = candidateName;
-                return true;
-            }
-        }
-    }
-
-    /* Compatibility aliases and backup names when the helper has no match. */
-    const size_t count = sizeof(GIVE_Items) / sizeof(GIVE_Items[0]);
-    for (size_t i = 0; i < count; i++) {
-        if (strcmp(name, GIVE_Items[i].normalizedName) == 0) {
-            *itemType = GIVE_Items[i].itemType;
-            if (displayName) *displayName = GIVE_Items[i].displayName;
+    for (int candidate = 1; candidate <= GIVE_MAX_ITEM_TYPE; candidate++) {
+        const char *nativeName = GIVE_NameForItemType(candidate);
+        if (!nativeName) continue;
+        char candidateName[GIVE_MAX_ITEM_NAME];
+        if (!GIVE_NormalizeName(nativeName, candidateName,
+                                sizeof(candidateName))) continue;
+        if (strcmp(wanted, candidateName) == 0) {
+            *itemType = candidate;
+            if (displayName) *displayName = nativeName;
             return true;
         }
     }
-
     return false;
 }
 
@@ -504,7 +408,7 @@ static void GIVE_DropItem(
     int amount
 ) {
     if (amount < 1 || amount > GIVE_MAX_AMOUNT) {
-        GIVE_SendMessage(server, "[Give] Amount must be between 1 and 99.");
+        GIVE_SendMessage(server, clientID, "[Give] Amount must be between 1 and 99.");
         return;
     }
 
@@ -595,17 +499,36 @@ static void GIVE_DropItem(
     fprintf(stderr, "[Give] Native drop calls completed: %d item(s).\n",
             amount);
 
+    id blockheadNameObject = GIVE_ObjectIvar(blockhead, "name");
+    const char *blockheadName = GIVE_UTF8(blockheadNameObject);
+    if (!blockheadName || !*blockheadName) blockheadName = "your Blockhead";
+
     char message[192];
     if (displayName) {
+        char readableName[GIVE_MAX_ITEM_NAME];
+        size_t i = 0;
+        bool capitalise = true;
+        for (; displayName[i] && i + 1 < sizeof(readableName); i++) {
+            unsigned char ch = (unsigned char)displayName[i];
+            if (ch == '_' || ch == '-') {
+                readableName[i] = ' ';
+                capitalise = true;
+            } else {
+                readableName[i] = capitalise
+                    ? (char)toupper(ch) : (char)tolower(ch);
+                capitalise = isspace(ch) != 0;
+            }
+        }
+        readableName[i] = '\0';
         snprintf(message, sizeof(message),
-            "[Give] Dropped %d x %s (ID: %d) at (%d, %d).",
-            amount, displayName, itemType, position.x, position.y);
+            "[Give] Gave %d x %s (ID: %d) to %s.",
+            amount, readableName, itemType, blockheadName);
     } else {
         snprintf(message, sizeof(message),
-            "[Give] Dropped %d item(s) (ID: %d) at (%d, %d).",
-            amount, itemType, position.x, position.y);
+            "[Give] Gave %d item(s) (ID: %d) to %s.",
+            amount, itemType, blockheadName);
     }
-    GIVE_SendMessage(server, message);
+    GIVE_SendMessage(server, clientID, message);
 }
 
 static void GIVE_HandleCommand(
@@ -674,7 +597,7 @@ static void GIVE_HandleCommand(
             char amountText[24];
             size_t amountLength = (size_t)(end - lastToken);
             if (amountLength == 0 || amountLength >= sizeof(amountText)) {
-                GIVE_SendMessage(self, "[Give] Invalid amount.");
+                GIVE_SendMessage(self, clientID, "[Give] Invalid amount.");
                 GIVE_DrainPool(pool);
                 return;
             }
@@ -704,7 +627,7 @@ static void GIVE_HandleCommand(
 
     while (*arguments && isspace((unsigned char)*arguments)) arguments++;
     if (!*arguments) {
-        GIVE_SendMessage(self, "[Give] Missing item name or ID.");
+        GIVE_SendMessage(self, clientID, "[Give] Missing item name or ID.");
         GIVE_DrainPool(pool);
         return;
     }
@@ -718,7 +641,7 @@ static void GIVE_HandleCommand(
             arguments);
         fprintf(stderr, "[Give] Could not resolve item argument: %.100s\n",
                 arguments);
-        GIVE_SendMessage(self, message);
+        GIVE_SendMessage(self, clientID, message);
         GIVE_DrainPool(pool);
         return;
     }
@@ -740,7 +663,7 @@ static void *GIVE_Install(void *unused) {
     bool itemNameHelperAvailable = GIVE_InstallItemTypeNameHelper();
     fprintf(stderr, "[Give] Dynamic item-name lookup: %s\n",
             itemNameHelperAvailable ? "available" :
-            "unavailable; using fallback table");
+            "unavailable; named items are disabled");
     if (!serverClass || !dynamicWorldClass) {
         fprintf(stderr,
             "[Give] BHServer or DynamicWorld class not found.\n");
