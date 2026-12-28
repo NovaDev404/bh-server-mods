@@ -55,10 +55,8 @@ static void Mode_HookLoadWorld(id self, SEL command,
 
     if (mode && strcmp(mode, "CUSTOM") == 0) {
         finalConvert = YES;
-        fprintf(stderr, "[MODE-MGR] Requesting custom-rules conversion.\n");
     } else if (mode && strcmp(mode, "VANILLA") == 0) {
         finalConvert = NO;
-        fprintf(stderr, "[MODE-MGR] Requesting vanilla world mode.\n");
     }
 
     Mode_OriginalLoadWorld(self, command, saveDict, saveID, port,
@@ -90,11 +88,8 @@ static id Mode_HookInitWorld(id self, SEL command,
          */
         rulesToPass = nil;
         expertModeToPass = NO;
-        fprintf(stderr,
-                "[MODE-MGR] Initialising with default vanilla rules.\n");
     } else if (mode && strcmp(mode, "EXPERT") == 0) {
         expertModeToPass = YES;
-        fprintf(stderr, "[MODE-MGR] Initialising with expert mode enabled.\n");
     }
 
     return Mode_OriginalInitWorld(
@@ -172,9 +167,8 @@ static void *Mode_InstallThread(void *argument) {
         nanosleep(&retryDelay, NULL);
     }
 
-    fprintf(stderr, "[MODE-MGR] loadWorld hook: %s\n",
-            Mode_CommandHookInstalled ? "ACTIVE" : "UNAVAILABLE");
-    fprintf(stderr, "[MODE-MGR] World initializer hook: %s\n",
+    fprintf(stderr, "[MODE-MGR] Hooks: loadWorld=%s, worldInit=%s.\n",
+            Mode_CommandHookInstalled ? "ACTIVE" : "UNAVAILABLE",
             Mode_WorldHookInstalled ? "ACTIVE" : "UNAVAILABLE");
     return NULL;
 }
