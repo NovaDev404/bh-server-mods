@@ -334,7 +334,7 @@ static void* ZAF_install_thread(void* arg) {
             ZAF_orig_BH_update = ZAF_method_getImplementation(mUpd);
             ZAF_method_setImplementation(mUpd, (ZAF_IMP)ZAF_Hook_BH_Update);
             ZAF_ready = true;
-            printf("[Anti-Fly] Ready: command hook=%s; player-update hook=ACTIVE.\\n",
+            printf("[Anti-Fly] Ready: command hook=%s; player-update hook=ACTIVE.\n",
                    commandHookActive ? "ACTIVE" : "UNAVAILABLE");
         }
     }
