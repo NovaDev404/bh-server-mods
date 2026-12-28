@@ -8,6 +8,10 @@
  * The supplied blockheads_server171 binary advances World.worldTime as a
  * double. Its day/night calculation uses worldTime / 900.0; the separate
  * timeOfDayFraction float is not the running world clock.
+ *
+ * The world's cycle starts at sunrise, while the command presents civil-style
+ * time with midnight six hours before that cycle origin. Therefore the
+ * displayed clock is world-cycle time + 06:00.
  */
 
 #define _GNU_SOURCE
@@ -134,6 +138,7 @@ static bool TIME_IsModeratorOrAdmin(id server, id clientID) {
  * separate float value, not the running world clock.
  */
 #define TIME_DAY_DURATION_SECONDS 900.0
+#define TIME_CLOCK_OFFSET_MINUTES 360
 
 static bool TIME_ReadWorldTime(id world, double *worldTime) {
     if (!world || !worldTime) return false;
@@ -206,7 +211,15 @@ static bool TIME_SetWorldTime(id world, int hours, int minutes) {
      * position in the 900-second cycle, avoiding a reset of world age.
      */
     double dayNumber = floor(currentWorldTime / TIME_DAY_DURATION_SECONDS);
-    double fraction = ((double)(hours * 60 + minutes)) / 1440.0;
+
+    /*
+     * Convert the displayed clock back to the world's sunrise-based cycle.
+     * For example, displayed 06:00 maps to cycle 00:00, and displayed 00:00
+     * maps to cycle 18:00.
+     */
+    int cycleMinutes =
+        (hours * 60 + minutes - TIME_CLOCK_OFFSET_MINUTES + 1440) % 1440;
+    double fraction = ((double)cycleMinutes) / 1440.0;
     double updatedWorldTime =
         dayNumber * TIME_DAY_DURATION_SECONDS +
         fraction * TIME_DAY_DURATION_SECONDS;
@@ -303,7 +316,7 @@ static void TIME_HandleCommand(id self, SEL command, id commandString, id client
 
         double fraction = TIME_DayFraction(worldTime);
         int totalMinutes = (int)(fraction * 1440.0 + 0.5);
-        if (totalMinutes >= 1440) totalMinutes = 0;
+        totalMinutes = (totalMinutes + TIME_CLOCK_OFFSET_MINUTES) % 1440;
 
         char message[96];
         snprintf(message, sizeof(message), "[Time] Current world time: %02d:%02d.",
