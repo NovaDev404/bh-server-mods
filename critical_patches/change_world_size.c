@@ -162,6 +162,9 @@ static id Size_HookInitWorld(id self, SEL command,
         int actualWidth = 0;
         if (Size_ReadIntIvar(result, "worldWidthMacro", &actualWidth)) {
             if (actualWidth != Size_TargetMacroWidth) {
+                fprintf(stderr,
+                        "[WORLD-SIZE] Width verification failed: requested %d, got %d.\\n",
+                        Size_TargetMacroWidth, actualWidth);
             }
         } else {
             fprintf(stderr,
