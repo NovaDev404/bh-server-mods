@@ -27,6 +27,8 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <dlfcn.h>
+#include <link.h>
+#include <inttypes.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
 #include "command_hook_lock.h"
@@ -38,6 +40,9 @@
 #define GIVE_SERVER_CLASS "BHServer"
 #define GIVE_DYNAMIC_WORLD_CLASS "DynamicWorld"
 #define GIVE_MAX_ITEM_NAME 96
+#define GIVE_MAX_ITEM_TYPE 1105
+#define GIVE_MAX_AMOUNT 99
+#define GIVE_ITEM_NAME_HELPER_ADDRESS ((uintptr_t)0x864da0)
 
 typedef struct {
     int32_t x;
@@ -303,6 +308,86 @@ static const char *GIVE_NameForItemType(int itemType) {
     return (name && *name) ? name : NULL;
 }
 
+static bool GIVE_CheckMainExecutableRange(
+    struct dl_phdr_info *info,
+    size_t infoSize,
+    void *context
+) {
+    (void)infoSize;
+    uintptr_t *target = (uintptr_t *)context;
+    if (!info || !target) return 0;
+    if (info->dlpi_name && info->dlpi_name[0] != '\0') return 0;
+
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *phdr = &info->dlpi_phdr[i];
+        if (phdr->p_type != PT_LOAD || !(phdr->p_flags & PF_X)) continue;
+
+        uintptr_t start = (uintptr_t)info->dlpi_addr +
+                          (uintptr_t)phdr->p_vaddr;
+        uintptr_t end = start + (uintptr_t)phdr->p_memsz;
+        if (*target >= start && *target < end &&
+            32 <= end - *target) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * blockheads_server171 is a non-PIE ELF. Its full static symbol table places
+ * the local function _ZL20NSStringFromItemType8ItemType at 0x864da0.
+ * This function is local (not in .dynsym), so dlsym() cannot resolve it.
+ * Verify the executable mapping and the exact function prologue before use.
+ */
+static bool GIVE_InstallItemTypeNameHelper(void) {
+    static const unsigned char expectedPrefix[32] = {
+        0x55, 0x48, 0x89, 0xe5, 0x89, 0x7d, 0xf4, 0xff,
+        0xcf, 0x89, 0xf8, 0x81, 0xef, 0x50, 0x04, 0x00,
+        0x00, 0x48, 0x89, 0x45, 0xe8, 0x89, 0x7d, 0xe4,
+        0x0f, 0x87, 0x74, 0x18, 0x00, 0x00, 0x48, 0x8d
+    };
+
+    uintptr_t address = GIVE_ITEM_NAME_HELPER_ADDRESS;
+    if (!dl_iterate_phdr(GIVE_CheckMainExecutableRange, &address)) {
+        fprintf(stderr,
+                "[Give] Item-name helper unavailable: address is not in "
+                "the main executable's code segment.\n");
+        return false;
+    }
+
+    if (memcmp((const void *)address, expectedPrefix,
+               sizeof(expectedPrefix)) != 0) {
+        fprintf(stderr,
+                "[Give] Item-name helper unavailable: this is not the "
+                "inspected blockheads_server171 build.\n");
+        return false;
+    }
+
+    GIVE_ItemTypeName = (GIVE_ItemTypeNameIMP)address;
+
+    id pool = GIVE_CreatePool();
+    char normalized[GIVE_MAX_ITEM_NAME];
+    const char *name = GIVE_NameForItemType(1048);
+    bool valid = name &&
+        GIVE_NormalizeName(name, normalized, sizeof(normalized)) &&
+        strcmp(normalized, "dirt") == 0;
+    GIVE_DrainPool(pool);
+
+    if (!valid) {
+        GIVE_ItemTypeName = NULL;
+        fprintf(stderr,
+                "[Give] Item-name helper failed sanity check (item 1048 "
+                "should be Dirt); using fallback table.\n");
+        return false;
+    }
+
+    fprintf(stderr,
+            "[Give] Verified native item-name helper at 0x%" PRIxPTR
+            " (item IDs 1-%d).\n",
+            address, GIVE_MAX_ITEM_TYPE);
+    return true;
+}
+
 static bool GIVE_ResolveItem(
     const char *argument,
     int *itemType,
@@ -363,24 +448,12 @@ static bool GIVE_ResolveItem(
 
     if (!GIVE_NormalizeName(trimmed, name, sizeof(name))) return false;
 
-    const size_t count = sizeof(GIVE_Items) / sizeof(GIVE_Items[0]);
-    for (size_t i = 0; i < count; i++) {
-        if (strcmp(name, GIVE_Items[i].normalizedName) == 0) {
-            *itemType = GIVE_Items[i].itemType;
-            if (displayName) *displayName = GIVE_Items[i].displayName;
-            return true;
-        }
-    }
-
     /*
-     * The inspected executable contains NSStringFromItemType(ItemType).
-     * Resolve the exported helper dynamically so the game remains the source
-     * of truth for item names instead of freezing a manually copied list.
-     * The ItemType enum in this build is bounded by ITEM_MAX; scan a generous
-     * range to include any values added by compatible server revisions.
+     * Resolve against the server's own NSStringFromItemType helper first.
+     * This enumerates the complete ItemType name mapping in this build.
      */
     if (GIVE_ItemTypeName) {
-        for (int candidate = 0; candidate < 4096; candidate++) {
+        for (int candidate = 1; candidate <= GIVE_MAX_ITEM_TYPE; candidate++) {
             const char *candidateName = GIVE_NameForItemType(candidate);
             if (!candidateName) continue;
 
@@ -400,6 +473,16 @@ static bool GIVE_ResolveItem(
         }
     }
 
+    /* Compatibility aliases and backup names when the helper has no match. */
+    const size_t count = sizeof(GIVE_Items) / sizeof(GIVE_Items[0]);
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(name, GIVE_Items[i].normalizedName) == 0) {
+            *itemType = GIVE_Items[i].itemType;
+            if (displayName) *displayName = GIVE_Items[i].displayName;
+            return true;
+        }
+    }
+
     return false;
 }
 
@@ -407,8 +490,14 @@ static void GIVE_DropItem(
     id server,
     id clientID,
     int itemType,
-    const char *displayName
+    const char *displayName,
+    int amount
 ) {
+    if (amount < 1 || amount > GIVE_MAX_AMOUNT) {
+        GIVE_SendMessage(server, "[Give] Amount must be between 1 and 99.");
+        return;
+    }
+
     if (!clientID) {
         GIVE_SendMessage(server,
             "[Give] Run /give from in-game player chat.");
@@ -471,35 +560,40 @@ static void GIVE_DropItem(
         return;
     }
 
+    /* Keep the exact native call and arguments proven by GiveTest. */
     GIVE_CreateFreeBlockIMP spawn = (GIVE_CreateFreeBlockIMP)rawImp;
     fprintf(stderr,
-            "[Give] Calling native drop: item=%d pos=(%d,%d) blockhead=%p world=%p\n",
-            itemType, position.x, position.y, blockhead, dynamicWorld);
-    spawn(
-        dynamicWorld,
-        spawnSel,
-        position,
-        itemType,
-        1,
-        0,
-        nil,
-        nil,
-        1,
-        0,
-        blockhead
-    );
-    fprintf(stderr, "[Give] Native drop call returned for item=%d.\n",
-            itemType);
+            "[Give] Spawning %d item(s): type=%d pos=(%d,%d) blockhead=%p world=%p\n",
+            amount, itemType, position.x, position.y, blockhead, dynamicWorld);
+
+    for (int i = 0; i < amount; i++) {
+        spawn(
+            dynamicWorld,
+            spawnSel,
+            position,
+            itemType,
+            1,
+            0,
+            nil,
+            nil,
+            1,
+            0,
+            blockhead
+        );
+    }
+
+    fprintf(stderr, "[Give] Native drop calls completed: %d item(s).\n",
+            amount);
 
     char message[192];
     if (displayName) {
         snprintf(message, sizeof(message),
-            "[Give] Dropped 1 x %s (ID: %d) at (%d, %d).",
-            displayName, itemType, position.x, position.y);
+            "[Give] Dropped %d x %s (ID: %d) at (%d, %d).",
+            amount, displayName, itemType, position.x, position.y);
     } else {
         snprintf(message, sizeof(message),
-            "[Give] Dropped 1 item (ID: %d) at (%d, %d).",
-            itemType, position.x, position.y);
+            "[Give] Dropped %d item(s) (ID: %d) at (%d, %d).",
+            amount, itemType, position.x, position.y);
     }
     GIVE_SendMessage(server, message);
 }
@@ -518,13 +612,9 @@ static void GIVE_HandleCommand(
         return;
     }
 
-    /*
-     * Match the command using the tokenisation strategy from the previously
-     * live-tested GiveTest hook. Preserve the full remainder for multi-word
-     * names such as "red brick".
-     */
     char commandBuffer[256];
     snprintf(commandBuffer, sizeof(commandBuffer), "%s", raw);
+
     char *save = NULL;
     char *commandName = strtok_r(commandBuffer, " \t\r\n", &save);
     if (!commandName || strcasecmp(commandName, "/give") != 0) {
@@ -534,37 +624,99 @@ static void GIVE_HandleCommand(
         return;
     }
 
-    fprintf(stderr, "[Give] Command handler received: %s (client=%p)\n",
+    fprintf(stderr, "[Give] Received command: %s (client=%p)\n",
             raw, clientID);
 
     id pool = GIVE_CreatePool();
-    const char *argument = save ? save : "";
-    while (*argument && isspace((unsigned char)*argument)) argument++;
+    char *arguments = save ? save : (char *)"";
+    while (*arguments && isspace((unsigned char)*arguments)) arguments++;
 
-    if (!*argument) {
+    if (!*arguments) {
         GIVE_SendMessage(self,
-            "[Give] Usage: /give <itemId> or /give <itemName>. Try dirt, stone, red brick, or 1048.");
+            "[Give] Usage: /give <item> [amount]. Examples: /give dirt, /give 1048, /give red brick 5.");
+        GIVE_DrainPool(pool);
+        return;
+    }
+
+    /* If there is more than one token, a final number is the amount. */
+    int amount = 1;
+    char *end = arguments + strlen(arguments);
+    while (end > arguments && isspace((unsigned char)end[-1])) {
+        *--end = '\0';
+    }
+
+    char *lastToken = end;
+    while (lastToken > arguments &&
+           !isspace((unsigned char)lastToken[-1])) {
+        lastToken--;
+    }
+
+    if (lastToken > arguments) {
+        bool numericAmount = true;
+        for (char *p = lastToken; p < end; p++) {
+            if (!isdigit((unsigned char)*p)) {
+                numericAmount = false;
+                break;
+            }
+        }
+
+        if (numericAmount) {
+            char amountText[24];
+            size_t amountLength = (size_t)(end - lastToken);
+            if (amountLength == 0 || amountLength >= sizeof(amountText)) {
+                GIVE_SendMessage(self, "[Give] Invalid amount.");
+                GIVE_DrainPool(pool);
+                return;
+            }
+
+            memcpy(amountText, lastToken, amountLength);
+            amountText[amountLength] = '\0';
+
+            char *parseEnd = NULL;
+            long parsedAmount = strtol(amountText, &parseEnd, 10);
+            if (!parseEnd || *parseEnd != '\0' ||
+                parsedAmount < 1 || parsedAmount > GIVE_MAX_AMOUNT) {
+                GIVE_SendMessage(self,
+                    "[Give] Amount must be between 1 and 99.");
+                GIVE_DrainPool(pool);
+                return;
+            }
+
+            amount = (int)parsedAmount;
+            char *itemEnd = lastToken;
+            while (itemEnd > arguments &&
+                   isspace((unsigned char)itemEnd[-1])) {
+                itemEnd--;
+            }
+            *itemEnd = '\0';
+        }
+    }
+
+    while (*arguments && isspace((unsigned char)*arguments)) arguments++;
+    if (!*arguments) {
+        GIVE_SendMessage(self, "[Give] Missing item name or ID.");
         GIVE_DrainPool(pool);
         return;
     }
 
     int itemType = 0;
     const char *displayName = NULL;
-    if (!GIVE_ResolveItem(argument, &itemType, &displayName)) {
+    if (!GIVE_ResolveItem(arguments, &itemType, &displayName)) {
         char message[192];
         snprintf(message, sizeof(message),
-            "[Give] Unknown or unsupported item: %.80s. Use a supported name or numeric ID.",
-            argument);
+            "[Give] Unknown item: %.100s. Use an item name or numeric ID.",
+            arguments);
         fprintf(stderr, "[Give] Could not resolve item argument: %.100s\n",
-                argument);
+                arguments);
         GIVE_SendMessage(self, message);
         GIVE_DrainPool(pool);
         return;
     }
 
-    fprintf(stderr, "[Give] Resolved '%.100s' to item type %d.\n",
-            argument, itemType);
-    GIVE_DropItem(self, clientID, itemType, displayName);
+    fprintf(stderr,
+            "[Give] Resolved item '%s' to type %d, amount %d.\n",
+            arguments, itemType, amount);
+    GIVE_DropItem(self, clientID, itemType, displayName, amount);
     GIVE_DrainPool(pool);
 }
 
@@ -575,26 +727,10 @@ static void *GIVE_Install(void *unused) {
     Class serverClass = objc_getClass(GIVE_SERVER_CLASS);
     Class dynamicWorldClass = objc_getClass(GIVE_DYNAMIC_WORLD_CLASS);
 
-    /*
-     * The binary contains the ItemType-to-NSString helper. Try the plain
-     * symbol first, then the common Itanium C++ mangled forms.
-     */
-    GIVE_ItemTypeName = (GIVE_ItemTypeNameIMP)dlsym(
-        RTLD_DEFAULT, "NSStringFromItemType"
-    );
-    if (!GIVE_ItemTypeName) {
-        GIVE_ItemTypeName = (GIVE_ItemTypeNameIMP)dlsym(
-            RTLD_DEFAULT, "_Z20NSStringFromItemType8ItemType"
-        );
-    }
-    if (!GIVE_ItemTypeName) {
-        GIVE_ItemTypeName = (GIVE_ItemTypeNameIMP)dlsym(
-            RTLD_DEFAULT, "_ZL20NSStringFromItemType8ItemType"
-        );
-    }
-
+    bool itemNameHelperAvailable = GIVE_InstallItemTypeNameHelper();
     fprintf(stderr, "[Give] Dynamic item-name lookup: %s\n",
-            GIVE_ItemTypeName ? "available" : "unavailable; using fallback table");
+            itemNameHelperAvailable ? "available" :
+            "unavailable; using fallback table");
     if (!serverClass || !dynamicWorldClass) {
         fprintf(stderr,
             "[Give] BHServer or DynamicWorld class not found.\n");
