@@ -80,6 +80,7 @@ static void PlayerLimit_LoadWorldHook(id self, SEL command,
                                       int worldWidthMacro, int credit,
                                       id cloudSalt, id ownerName, id privacy,
                                       BOOL convertToCustomRules, BOOL noExit) {
+    (void)maxPlayers;
     if (!PlayerLimit_OriginalLoadWorld) {
         fprintf(stderr,
                 "[PLAYER-LIMIT] Original world-load method unavailable.\n");
