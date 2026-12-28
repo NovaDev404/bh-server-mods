@@ -65,8 +65,8 @@ typedef void (*GIVE_DrainIMP)(id, SEL);
  * Names are normalised to lowercase alphanumeric characters, so entries such
  * as "redbrick" also match "red brick", "red-brick", and "red_brick".
  *
- * Keep this table limited to ordinary building/material items. Numeric IDs
- * are checked against the same table; unknown IDs are rejected.
+ * The table provides convenient names for common building/material items.
+ * Numeric item IDs are accepted directly from 0 through 65535.
  */
 static const GIVE_ItemDefinition GIVE_Items[] = {
     { "stone", "Stone", 1024 },
@@ -96,6 +96,7 @@ static const GIVE_ItemDefinition GIVE_Items[] = {
     { "ironblock", "Iron Block", 1069 },
     { "steelblock", "Steel Block", 1070 },
     { "blackglass", "Black Glass", 1076 },
+    { "tradeportal", "Trade Portal", 210 },
     { "platinumblock", "Platinum Block", 1089 },
     { "titaniumblock", "Titanium Block", 1090 },
     { "carbonfiberblock", "Carbon Fiber Block", 1091 },
@@ -283,14 +284,6 @@ static bool GIVE_NormalizeName(
     return used > 0;
 }
 
-static bool GIVE_IsAllowedType(int itemType) {
-    const size_t count = sizeof(GIVE_Items) / sizeof(GIVE_Items[0]);
-    for (size_t i = 0; i < count; i++) {
-        if (GIVE_Items[i].itemType == itemType) return true;
-    }
-    return false;
-}
-
 static bool GIVE_ResolveItem(
     const char *argument,
     int *itemType,
@@ -327,8 +320,6 @@ static bool GIVE_ResolveItem(
         }
 
         int resolved = (int)parsed;
-        if (!GIVE_IsAllowedType(resolved)) return false;
-
         *itemType = resolved;
         if (displayName) {
             *displayName = NULL;
