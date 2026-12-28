@@ -132,11 +132,14 @@ clang -std=c11 -Wall -Wextra -Werror -pedantic tests/emoji_fix_test.c -o /tmp/em
 | `world_edit` | Adds `/setblock`, `/fill`, `/del`, and `/replace` using direct coordinates. Requires the Coordinates mod; skips unloaded tiles. |
 | `coordinates` | Adds `/coords` to display your own active Blockhead's tile coordinates. Required by coordinate-based WorldEdit commands. |
 | `teleportation` | Adds `/tp X Y`, `/tp PlayerName X Y` (mod/admin), `/tp PlayerName`, `/tp p1 p2` (mod/admin), `/tp spawn`, and `/tp coords`; every teleport is saved to `world_db` after a five-second warning and disconnect, so the player rejoins at the destination. |
-| `give_test` | Test-only `/give test` command; drops one Dirt item at the issuing player's active Blockhead position using the server's native free-block creation method. || `server_tp_test` | Standalone debugging mod: `/tp test` uses the server-native teleport method to move the command sender 10 tiles right and 5 tiles up, without disconnecting. Load this instead of `teleportation` while testing. |
+| `give` | Adds `/give <itemId>` and `/give <itemName>` to drop one supported building/material item beside the issuing player's active Blockhead. |
+| `server_tp_test` | Standalone debugging mod: `/tp test` uses the server-native teleport method to move the command sender 10 tiles right and 5 tiles up, without disconnecting. Load this instead of `teleportation` while testing. |
 | `freight_car_patch` / `portal_chest_patch` | Fixes or modifies item behaviour to prevent crashes or exploits. |
 | `player_limit_patch` | Raises the server and ENet 32-player caps. Select a maximum of 1–127 players when starting the world; defaults to 127. |
 
 Use `/time 1:00` or `/time 13:02` to set the in-game clock. The command accepts 24-hour times from `0:00` through `23:59`; `/time` displays the current world time. Changing the time requires moderator or admin permissions.
+
+The `give` mod accepts either a numeric item ID or a case-insensitive item name. Multi-word names are supported, so `/give red brick` works alongside `/give 1026`. The name and ID forms share the same supported building/material item allowlist; unsupported values are rejected. Examples: `/give dirt`, `/give stone`, and `/give 1048`.
 
 The optional `player_limit_patch` targets the supplied `blockheads_server171` binary. It raises both the server-side 32-player check and ENet peer allocation, then sets the world maximum to your selected value (up to 127). It validates the expected machine-code signatures before changing them; other server builds may use different machine code and are not assumed compatible.
 
