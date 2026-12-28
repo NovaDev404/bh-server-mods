@@ -139,7 +139,7 @@ clang -std=c11 -Wall -Wextra -Werror -pedantic tests/emoji_fix_test.c -o /tmp/em
 
 Use `/time 1:00` or `/time 13:02` to set the in-game clock. The command accepts 24-hour times from `0:00` through `23:59`; `/time` displays the current world time. Changing the time requires moderator or admin permissions.
 
-The `give` mod accepts a numeric item ID from 0 to 65535 or a case-insensitive name from its common building/material name table. Multi-word names are supported, so `/give red brick` works alongside `/give 1026`. Numeric IDs are passed directly to the native drop method and are not limited to names in the table; the ID still needs to be a valid game item type. Examples: `/give dirt`, `/give stone`, and `/give 1048` (Dirt).
+The `give` mod accepts a numeric item ID from 0 to 65535 or a case-insensitive item name. It attempts to resolve names through the server binary's `NSStringFromItemType(ItemType)` helper, scanning the game's item-type range so the game itself supplies the names. If that helper is not exported by the server build, it falls back to the bundled common-material name table. Multi-word names are supported, so `/give red brick` works alongside `/give 1026`. Numeric IDs are passed directly to the native drop method; the ID still needs to be a valid game item type. Examples: `/give dirt`, `/give stone`, and `/give 1048`.
 
 The optional `player_limit_patch` targets the supplied `blockheads_server171` binary. It raises both the server-side 32-player check and ENet peer allocation, then sets the world maximum to your selected value (up to 127). It validates the expected machine-code signatures before changing them; other server builds may use different machine code and are not assumed compatible.
 
