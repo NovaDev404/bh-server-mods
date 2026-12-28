@@ -41,6 +41,7 @@
 
 typedef void (*TP_CommandIMP)(id, SEL, id, id);
 typedef void (*TP_ChatIMP)(id, SEL, id, unsigned char, id);
+typedef id (*TPR_ArrayWithObjectsCountIMP)(id, SEL, const id *, unsigned long);
 typedef id (*TP_ObjectGetterIMP)(id, SEL);
 typedef id (*TP_ObjectArgIMP)(id, SEL, id);
 typedef unsigned long (*TP_CountIMP)(id, SEL);
@@ -64,6 +65,7 @@ typedef struct {
 
 static TP_CommandIMP TP_RealCommand = NULL;
 static TP_ChatIMP TP_RealChat = NULL;
+static __thread id TPR_MessageRecipients = nil;
 
 static id TP_CreatePool(void) {
     Class cls = objc_getClass("NSAutoreleasePool");
@@ -608,8 +610,41 @@ static bool TPR_IsConnected(id server, id clientID) {
         ((TPR_BoolArgIMP)containsImp)(connectedIDs, containsSel, clientID) != 0;
 }
 
+static id TPR_RecipientsForClients(id first, id second, id third) {
+    id clients[3];
+    unsigned long count = 0;
+    id candidates[3] = { first, second, third };
+
+    for (unsigned long i = 0; i < 3; i++) {
+        id candidate = candidates[i];
+        if (!candidate) continue;
+
+        bool duplicate = false;
+        for (unsigned long j = 0; j < count; j++) {
+            if (TPR_StringEquals(clients[j], candidate)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) clients[count++] = candidate;
+    }
+
+    if (count == 0) return nil;
+    Class arrayClass = objc_getClass("NSArray");
+    if (!arrayClass) return nil;
+    SEL sel = sel_registerName("arrayWithObjects:count:");
+    Method method = class_getClassMethod(arrayClass, sel);
+    if (!method) return nil;
+    IMP imp = method_getImplementation(method);
+    return imp ? ((TPR_ArrayWithObjectsCountIMP)imp)(
+        (id)arrayClass, sel, clients, count
+    ) : nil;
+}
+
 static void TPR_SendMessage(id server, const char *message) {
-    if (!server || !message || !TPR_RealChat) return;
+    if (!message) return;
+    fprintf(stderr, "%s\n", message);
+    if (!server || !TPR_RealChat || !TPR_MessageRecipients) return;
 
     id text = TPR_String(message);
     if (text) {
@@ -618,7 +653,7 @@ static void TPR_SendMessage(id server, const char *message) {
             sel_registerName("sendChatMessage:displayNotification:sendToClients:"),
             text,
             1,
-            nil
+            TPR_MessageRecipients
         );
     }
 }
@@ -2242,6 +2277,7 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
 
     if (TP_IsCommand(raw, "/listblockheads")) {
         id pool = TP_CreatePool();
+        TPR_MessageRecipients = TPR_RecipientsForClients(clientID, nil, nil);
         TP_HandleListBlockheads(self, raw, clientID);
         TP_DrainPool(pool);
         return;
@@ -2253,6 +2289,7 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
     }
 
     id pool = TP_CreatePool();
+    TPR_MessageRecipients = TPR_RecipientsForClients(clientID, nil, nil);
     char buffer[513];
     snprintf(buffer, sizeof(buffer), "%s", raw);
 
@@ -2335,6 +2372,7 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
              resolvedBlockheadName, targetOwnerName);
 
     uint64_t destination = 0;
+    id destinationClientID = nil;
     bool hasCoordinates = count == 3;
     if (hasCoordinates) {
         int32_t x = 0, y = 0;
@@ -2388,6 +2426,7 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
             TP_DrainPool(pool);
             return;
         }
+        destinationClientID = TPR_ObjectIvar(destinationBlockhead, "clientID");
         TPR_IntPair destinationPosition = {0, 0};
         if (!TPR_GetBlockheadPosition(destinationBlockhead,
                                       &destinationPosition)) {
@@ -2404,6 +2443,9 @@ static void TP_HandleCommand(id self, SEL command, id commandString, id clientID
         (void)destinationIsSelf;
     }
 
+    TPR_MessageRecipients = TPR_RecipientsForClients(
+        clientID, targetClientID, destinationClientID
+    );
     TP_QueueTeleport(self, world, targetBlockhead, destination, targetLabel);
     TP_DrainPool(pool);
 }
