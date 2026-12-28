@@ -327,7 +327,7 @@ static bool GIVE_InstallItemTypeNameHelper(void) {
         GIVE_ItemTypeName = NULL;
         fprintf(stderr,
                 "[Give] Item-name helper failed sanity check (item 1048 "
-                "should be Dirt); using fallback table.\n");
+                "should be Dirt); named item lookup is disabled.\n");
         return false;
     }
 
@@ -413,7 +413,7 @@ static void GIVE_DropItem(
     }
 
     if (!clientID) {
-        GIVE_SendMessage(server,
+        GIVE_SendMessage(server, clientID,
             "[Give] Run /give from in-game player chat.");
         return;
     }
@@ -421,7 +421,7 @@ static void GIVE_DropItem(
     id dynamicWorld = GIVE_GetDynamicWorld(server);
     if (!dynamicWorld) {
         fprintf(stderr, "[Give] Drop aborted: DynamicWorld is nil.\n");
-        GIVE_SendMessage(server,
+        GIVE_SendMessage(server, clientID,
             "[Give] The world's DynamicWorld is unavailable.");
         return;
     }
@@ -430,14 +430,14 @@ static void GIVE_DropItem(
     if (!blockhead) {
         fprintf(stderr, "[Give] Drop aborted: no active Blockhead for client %p.\n",
                 clientID);
-        GIVE_SendMessage(server,
+        GIVE_SendMessage(server, clientID,
             "[Give] Could not find your active online Blockhead.");
         return;
     }
 
     uint64_t packedPosition = 0;
     if (!GIVE_UInt64Ivar(blockhead, "pos", &packedPosition)) {
-        GIVE_SendMessage(server,
+        GIVE_SendMessage(server, clientID,
             "[Give] Could not read your active Blockhead's position.");
         return;
     }
@@ -462,14 +462,14 @@ static void GIVE_DropItem(
         fprintf(stderr,
             "[Give] Refusing to call free-block method with unexpected "
             "signature: %s\n", actual ? actual : "(unknown)");
-        GIVE_SendMessage(server,
+        GIVE_SendMessage(server, clientID,
             "[Give] Native drop method is missing or has an unexpected signature. Check server logs.");
         return;
     }
 
     IMP rawImp = method_getImplementation(spawnMethod);
     if (!rawImp) {
-        GIVE_SendMessage(server,
+        GIVE_SendMessage(server, clientID,
             "[Give] Native drop method has no implementation.");
         return;
     }
@@ -565,7 +565,7 @@ static void GIVE_HandleCommand(
     while (*arguments && isspace((unsigned char)*arguments)) arguments++;
 
     if (!*arguments) {
-        GIVE_SendMessage(self,
+        GIVE_SendMessage(self, clientID,
             "[Give] Usage: /give <item> [amount]. Examples: /give dirt, /give 1048, /give red brick 5.");
         GIVE_DrainPool(pool);
         return;
@@ -609,7 +609,7 @@ static void GIVE_HandleCommand(
             long parsedAmount = strtol(amountText, &parseEnd, 10);
             if (!parseEnd || *parseEnd != '\0' ||
                 parsedAmount < 1 || parsedAmount > GIVE_MAX_AMOUNT) {
-                GIVE_SendMessage(self,
+                GIVE_SendMessage(self, clientID,
                     "[Give] Amount must be between 1 and 99.");
                 GIVE_DrainPool(pool);
                 return;
