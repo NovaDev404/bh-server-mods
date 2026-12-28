@@ -101,6 +101,7 @@ typedef id (*WE_DynRemFunc)(id, SEL, unsigned long long);
 typedef id (*WE_DynRemObjFunc)(id, SEL, unsigned long long, id); 
 typedef void (*WE_CmdFunc)(id, SEL, id, id);
 typedef void (*WE_ChatFunc)(id, SEL, id, BOOL, id);
+typedef id (*WE_ArrayWithObjectFunc)(id, SEL, id);
 typedef const char* (*WE_StrFunc)(id, SEL);
 typedef id   (*WE_StrFactoryFunc)(id, SEL, const char*);
 typedef void* (*WE_TileAtFunc)(int, int, id);
@@ -120,6 +121,7 @@ static WE_RemBgContFunc    WE_U_Real_RemBgCont = NULL;
 static WE_GetDynWorldFunc  WE_U_GetDynWorld = NULL;
 static WE_CmdFunc          WE_U_Real_Cmd = NULL;
 static WE_ChatFunc         WE_U_Real_Chat = NULL;
+static __thread id          WE_U_MessageClient = NULL;
 static WE_TileAtFunc       WE_U_CppTileAt = NULL;
 
 static id WE_U_World = NULL;
@@ -140,16 +142,31 @@ static id WE_MkStr(const char* text) {
     return f ? f((id)cls, sel, text) : NULL;
 }
 
+static id WE_RecipientsForClient(id clientID) {
+    if (!clientID) return nil;
+    Class arrayClass = objc_getClass("NSArray");
+    if (!arrayClass) return nil;
+    SEL sel = sel_registerName("arrayWithObject:");
+    Method method = class_getClassMethod(arrayClass, sel);
+    if (!method) return nil;
+    IMP imp = method_getImplementation(method);
+    return imp ? ((WE_ArrayWithObjectFunc)imp)((id)arrayClass, sel, clientID) : nil;
+}
+
 static void WE_Chat(const char* fmt, ...) {
-    if (!WE_U_Server || !WE_U_Real_Chat) {
-        printf("[WE_LOG] %s\n", fmt); return;
-    }
     char buffer[256];
     va_list args;
     va_start(args, fmt);
     vsnprintf(buffer, sizeof(buffer), fmt, args);
     va_end(args);
-    WE_U_Real_Chat(WE_U_Server, sel_registerName(SEL_CHAT), WE_MkStr(buffer), 1, nil);
+
+    fprintf(stderr, "%s\n", buffer);
+    if (!WE_U_Server || !WE_U_Real_Chat || !WE_U_MessageClient) return;
+
+    id recipients = WE_RecipientsForClient(WE_U_MessageClient);
+    id text = WE_MkStr(buffer);
+    if (!recipients || !text) return;
+    WE_U_Real_Chat(WE_U_Server, sel_registerName(SEL_CHAT), text, 1, recipients);
 }
 
 // --- FULL PARSER ---
@@ -628,6 +645,7 @@ static void WE_U_Hook_Cmd(id self, SEL _cmd, id commandStr, id client) {
         return;
     }
 
+    WE_U_MessageClient = client;
     if (!WE_U_World) WE_U_World = WE_GetServerWorld(self);
 
     const char *command = argv[0];
