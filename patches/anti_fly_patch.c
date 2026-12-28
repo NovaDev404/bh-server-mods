@@ -332,13 +332,13 @@ static void* ZAF_install_thread(void* arg) {
             ZAF_orig_BH_update = ZAF_method_getImplementation(mUpd);
             ZAF_method_setImplementation(mUpd, (ZAF_IMP)ZAF_Hook_BH_Update);
             ZAF_ready = true;
-            printf("[Anti-Fly] Ready: command hook=%s; player-update hook=ACTIVE.\\n",
+            printf("[Anti-Fly] Ready: command hook=%s; player-update hook=ACTIVE.\n",
                    commandHookActive ? "ACTIVE" : "UNAVAILABLE");
         } else {
-            printf("[Anti-Fly] Player-update hook unavailable: Blockhead update method not found.\\n");
+            printf("[Anti-Fly] Player-update hook unavailable: Blockhead update method not found.\n");
         }
     } else {
-        printf("[Anti-Fly] Player-update hook unavailable: Blockhead class not found.\\n");
+        printf("[Anti-Fly] Player-update hook unavailable: Blockhead class not found.\n");
     }
 
     return NULL;
@@ -351,6 +351,6 @@ void ZAF_init_entry() {
     pthread_t t;
     int result = pthread_create(&t, NULL, ZAF_install_thread, NULL);
     if (result != 0) {
-        fprintf(stderr, "[Anti-Fly] Failed to start installer thread: %d\\n", result);
+        fprintf(stderr, "[Anti-Fly] Failed to start installer thread: %d\n", result);
     }
 }
