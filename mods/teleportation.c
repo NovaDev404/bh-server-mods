@@ -425,7 +425,14 @@ static id TPR_GetWorld(id server) {
     return TPR_ObjectIvar(server, "world");
 }
 
-static id TPR_GetDynamicWorld(id world) {
+/*
+ * Accept the server object (same convention as TP_GetDynamicWorld above),
+ * then resolve server -> world -> dynamicWorld. Passing the server straight
+ * to an ivar lookup for "dynamicWorld" caused /listblockheads to report that
+ * online Blockheads were unavailable.
+ */
+static id TPR_GetDynamicWorld(id server) {
+    id world = TPR_GetWorld(server);
     return TPR_ObjectIvar(world, "dynamicWorld");
 }
 
