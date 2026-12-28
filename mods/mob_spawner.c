@@ -324,7 +324,6 @@ static void* MSpawn_Init(void* arg) {
         
         Method mT = class_getInstanceMethod(cls, sel_registerName("sendChatMessage:displayNotification:sendToClients:"));
         Real_MSpawn_Chat = (MS_ChatFunc)method_getImplementation(mT);
-        printf("[MSpawn] Hooked!\n");
     }
     return NULL;
 }
