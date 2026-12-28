@@ -43,7 +43,6 @@ RANK_MANAGER_URL="$REPO_RAW_URL/rank_manager.sh"
 CRITICAL_PATCHES=("name_exploit.c" "super_repair_mode.c" "change_world_mode.c" "change_world_size.c" "anti_crash_nullifier.c" "compact_logging.c" "emoji_fix.c")
 OPTIONAL_PATCHES=("freight_car_patch.c" "portal_chest_patch.c" "portal_patch.c" "trade_portal_patch.c" "anti_fly_patch.c" "player_limit_patch.c")
 MODS_FILES=(
-    "all_items_one_chest.c"
     "ban_all_new_drops.c"
     "chest_dupe_plus_any_item.c"
     "fill_chest_with_any_id.c"
@@ -284,6 +283,9 @@ EOF
 fi
 
 # --- COMPILACIÓN Y LIMPIEZA AUTOMÁTICA ---
+# Remove the retired Godchest mod from previous installations.
+rm -f patches/mods/all_items_one_chest.c patches/mods/all_items_one_chest.so
+
 # Remove the retired standalone reconnect test module from previous installs.
 rm -f patches/mods/tp_reconnect_test.c patches/mods/tp_reconnect_test.so
 # Retire the old chat bridge: the server already routes player slash commands natively.
