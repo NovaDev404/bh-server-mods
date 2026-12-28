@@ -635,18 +635,25 @@ static id TPR_RecipientsForClients(id first, id second, id third) {
 
 static void TPR_SendMessage(id server, const char *message) {
     if (!message) return;
-    if (!server || !TPR_RealChat || !TPR_MessageRecipients) return;
+
+    /* Console commands have no client list; log their reply once. */
+    if (!server || !TPR_RealChat || !TPR_MessageRecipients) {
+        fprintf(stderr, "%s\n", message);
+        return;
+    }
 
     id text = TPR_String(message);
-    if (text) {
-        TPR_RealChat(
-            server,
-            sel_registerName("sendChatMessage:displayNotification:sendToClients:"),
-            text,
-            1,
-            TPR_MessageRecipients
-        );
+    if (!text) {
+        fprintf(stderr, "[Teleportation] Could not create command reply.\n");
+        return;
     }
+    TPR_RealChat(
+        server,
+        sel_registerName("sendChatMessage:displayNotification:sendToClients:"),
+        text,
+        1,
+        TPR_MessageRecipients
+    );
 }
 
 static bool TPR_GetBlockheadPosition(id blockhead, TPR_IntPair *position) {
