@@ -5,9 +5,9 @@
  * /time without an argument displays the current world time.
  * Changing the time requires moderator or admin permissions.
  *
- * The supplied blockheads_server171 binary exposes World.timeOfDayFraction.
- * This is a fraction of a full day (0.0 <= value < 1.0), so a clock time is
- * stored as minutes since midnight divided by 1440.
+ * The supplied blockheads_server171 binary advances World.worldTime as a
+ * double. Its day/night calculation uses worldTime / 900.0; the separate
+ * timeOfDayFraction float is not the running world clock.
  */
 
 #define _GNU_SOURCE
