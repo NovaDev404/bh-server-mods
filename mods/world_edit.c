@@ -819,7 +819,6 @@ static void* WE_U_Init(void* arg) {
         Method mDyn = class_getInstanceMethod(clsWorld, sel_registerName(SEL_DYN_WORLD));
         if (mDyn) WE_U_GetDynWorld = (WE_GetDynWorldFunc)method_getImplementation(mDyn);
 
-        printf("[WE] Hooks Loaded.\n");
     }
     
     Class clsServer = objc_getClass(TARGET_SERVER_CLASS);
