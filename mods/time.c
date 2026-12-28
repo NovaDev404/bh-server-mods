@@ -146,7 +146,7 @@ static bool TIME_ReadWorldTime(id world, double *worldTime) {
     while (*encoding && strchr("rnNoORV", *encoding)) encoding++;
 
     if (*encoding != 'd') {
-        fprintf(stderr, "[Time] Expected World.worldTime to be a double, got: %s\\n",
+        fprintf(stderr, "[Time] Expected World.worldTime to be a double, got: %s\n",
                 ivar_getTypeEncoding(ivar));
         return false;
     }
@@ -193,7 +193,7 @@ static bool TIME_SetWorldTime(id world, int hours, int minutes) {
     if (!encoding) return false;
     while (*encoding && strchr("rnNoORV", *encoding)) encoding++;
     if (*encoding != 'd') {
-        fprintf(stderr, "[Time] Expected World.worldTime to be a double, got: %s\\n",
+        fprintf(stderr, "[Time] Expected World.worldTime to be a double, got: %s\n",
                 ivar_getTypeEncoding(ivar));
         return false;
     }
