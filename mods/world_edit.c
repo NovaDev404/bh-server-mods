@@ -640,12 +640,13 @@ static void WE_U_Hook_Cmd(id self, SEL _cmd, id commandStr, id client) {
         return;
     }
 
+    WE_U_MessageClient = client;
+
     if (!WE_CoordinatesModEnabled()) {
         WE_Chat("[WE] The Coordinates mod must be enabled to use WorldEdit.");
         return;
     }
 
-    WE_U_MessageClient = client;
     if (!WE_U_World) WE_U_World = WE_GetServerWorld(self);
 
     const char *command = argv[0];
