@@ -149,12 +149,10 @@ static void ZAF_Hook_Srv_HandleCmd(id self, SEL _cmd, id command, id issueClient
         
         if (strncasecmp(cmdStr, "/antifly off", 12) == 0) {
             ZAF_Enabled = false;
-            printf("[Anti-Fly] System disabled via command.\n");
             ZAF_SendSystemMsg("[Anti-Fly] System: DISABLED");
         } 
         else if (strncasecmp(cmdStr, "/antifly on", 11) == 0) {
             ZAF_Enabled = true;
-            printf("[Anti-Fly] System enabled via command.\n");
             ZAF_SendSystemMsg("[Anti-Fly] System: ENABLED");
         }
         else {
@@ -334,9 +332,13 @@ static void* ZAF_install_thread(void* arg) {
             ZAF_orig_BH_update = ZAF_method_getImplementation(mUpd);
             ZAF_method_setImplementation(mUpd, (ZAF_IMP)ZAF_Hook_BH_Update);
             ZAF_ready = true;
-            printf("[Anti-Fly] Ready: command hook=%s; player-update hook=ACTIVE.\n",
+            printf("[Anti-Fly] Ready: command hook=%s; player-update hook=ACTIVE.\\n",
                    commandHookActive ? "ACTIVE" : "UNAVAILABLE");
+        } else {
+            printf("[Anti-Fly] Player-update hook unavailable: Blockhead update method not found.\\n");
         }
+    } else {
+        printf("[Anti-Fly] Player-update hook unavailable: Blockhead class not found.\\n");
     }
 
     return NULL;
@@ -347,5 +349,8 @@ void ZAF_init_entry() {
     if (!dlsym(RTLD_DEFAULT, "objc_getClass")) return; // no ObjC runtime in this process
 
     pthread_t t;
-    pthread_create(&t, NULL, ZAF_install_thread, NULL);
+    int result = pthread_create(&t, NULL, ZAF_install_thread, NULL);
+    if (result != 0) {
+        fprintf(stderr, "[Anti-Fly] Failed to start installer thread: %d\\n", result);
+    }
 }
