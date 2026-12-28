@@ -132,7 +132,7 @@ clang -std=c11 -Wall -Wextra -Werror -pedantic tests/emoji_fix_test.c -o /tmp/em
 | `world_edit` | Adds `/setblock`, `/fill`, `/del`, and `/replace` using direct coordinates. Requires the Coordinates mod; skips unloaded tiles. |
 | `coordinates` | Adds `/coords` to display your own active Blockhead's tile coordinates. Required by coordinate-based WorldEdit commands. |
 | `teleportation` | Adds `/tp X Y`, `/tp PlayerName X Y` (mod/admin), `/tp PlayerName`, `/tp p1 p2` (mod/admin), `/tp spawn`, and `/tp coords`; every teleport is saved to `world_db` after a five-second warning and disconnect, so the player rejoins at the destination. |
-| `server_tp_test` | Standalone debugging mod: `/tp test` uses the server-native teleport method to move the command sender 10 tiles right and 5 tiles up, without disconnecting. Load this instead of `teleportation` while testing. |
+| `give_test` | Test-only `/give test` command; attempts to insert one Dirt item into the issuing player's active Blockhead using the native inventory method. || `server_tp_test` | Standalone debugging mod: `/tp test` uses the server-native teleport method to move the command sender 10 tiles right and 5 tiles up, without disconnecting. Load this instead of `teleportation` while testing. |
 | `freight_car_patch` / `portal_chest_patch` | Fixes or modifies item behaviour to prevent crashes or exploits. |
 | `player_limit_patch` | Raises the server and ENet 32-player caps. Select a maximum of 1–127 players when starting the world; defaults to 127. |
 
