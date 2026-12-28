@@ -50,8 +50,21 @@ typedef struct {
     int32_t y;
 } GIVE_Position;
 
+typedef void (*GIVE_CommandIMP)(id, SEL, id, id);
+typedef void (*GIVE_ChatIMP)(id, SEL, id, unsigned char, id);
+typedef id (*GIVE_StringFactoryIMP)(id, SEL, const char *);
+typedef const char *(*GIVE_UTF8IMP)(id, SEL);
+typedef unsigned long (*GIVE_CountIMP)(id, SEL);
+typedef id (*GIVE_ObjectAtIndexIMP)(id, SEL, unsigned long);
+typedef unsigned char (*GIVE_EqualIMP)(id, SEL, id);
+typedef unsigned char (*GIVE_BoolGetterIMP)(id, SEL);
+typedef id (*GIVE_AllocIMP)(id, SEL);
+typedef id (*GIVE_InitIMP)(id, SEL);
+typedef void (*GIVE_DrainIMP)(id, SEL);
+typedef id (*GIVE_ItemTypeNameIMP)(int);
 typedef id (*GIVE_ArrayWithObjectIMP)(id, SEL, id);
 
+static GIVE_ItemTypeNameIMP GIVE_ItemTypeName = NULL;
 static GIVE_CommandIMP GIVE_RealCommand = NULL;
 static GIVE_ChatIMP GIVE_RealChat = NULL;
 
@@ -258,7 +271,7 @@ static const char *GIVE_NameForItemType(int itemType) {
     return (name && *name) ? name : NULL;
 }
 
-static bool GIVE_CheckMainExecutableRange(
+static int GIVE_CheckMainExecutableRange(
     struct dl_phdr_info *info,
     size_t infoSize,
     void *context
