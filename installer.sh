@@ -54,7 +54,7 @@ MODS_FILES=(
     "world_edit.c"
     "coordinates.c"
     "teleportation.c"
-    "give_test.c"
+    "give.c"
     "server_tp_test.c"
 )
 
@@ -286,6 +286,9 @@ fi
 # --- COMPILACIÓN Y LIMPIEZA AUTOMÁTICA ---
 # Remove the retired Godchest mod from previous installations.
 rm -f patches/mods/all_items_one_chest.c patches/mods/all_items_one_chest.so
+
+# Remove the retired Give Test module from previous installations.
+rm -f patches/mods/give_test.c patches/mods/give_test.so
 
 # Remove the retired standalone reconnect test module from previous installs.
 rm -f patches/mods/tp_reconnect_test.c patches/mods/tp_reconnect_test.so
