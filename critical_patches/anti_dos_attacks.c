@@ -141,6 +141,17 @@ static IronDome_ENetDisconnectNow_IMP IronDome_ENetDisconnectNow =
     (IronDome_ENetDisconnectNow_IMP)IRON_ENET_PEER_DISCONNECT_NOW_ADDRESS;
 static pthread_mutex_t IronDome_StringMutex = PTHREAD_MUTEX_INITIALIZER;
 
+static volatile unsigned long IronDome_RejectedInputCount = 0;
+static volatile unsigned long IronDome_ExcessConnectCount = 0;
+
+static void IronDome_LogRejectedInput(const char *reason) {
+    unsigned long count = __sync_add_and_fetch(&IronDome_RejectedInputCount, 1);
+    if (count <= 3UL || count % 100UL == 0UL) {
+        printf("[IronDome] Rejected suspicious input (%s; total=%lu).\\n",
+               reason, count);
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /* Runtime helpers                                                            */
 /* ------------------------------------------------------------------------- */
@@ -451,8 +462,13 @@ static int IronDome_Hook_ENetHostService(void *host,
             (unsigned char)((ip >> 16) & 0xffU),
             (unsigned char)((ip >> 24) & 0xffU)
         };
-        printf("[IronDome] Excessive ENet connections from %u.%u.%u.%u; rejecting.\n",
-               b[0], b[1], b[2], b[3]);
+        unsigned long count =
+            __sync_add_and_fetch(&IronDome_ExcessConnectCount, 1);
+        if (count <= 3UL || count % 100UL == 0UL) {
+            printf("[IronDome] Rejected excessive ENet connections from "
+                   "%u.%u.%u.%u (total=%lu).\\n",
+                   b[0], b[1], b[2], b[3], count);
+        }
     }
 
     /* ENet_EVENT_TYPE_CONNECT is 1. Disconnect before the game layer sees it. */
@@ -568,7 +584,6 @@ static bool IronDome_SetupENetHook(void) {
     IronDome_Real_ENetHostService =
         (IronDome_ENetHostService_IMP)IronDome_ENetTrampoline;
     IronDome_ENetHookInstalled = true;
-    printf("[IronDome] ENet connection filter: ACTIVE (verified 16-byte atomic trampoline).\n");
     return true;
 }
 #else
@@ -686,21 +701,20 @@ static id IronDome_Hook_PlistWithData(
 
     Class dataClass = objc_getClass(IRON_NS_DATA_CLASS);
     if (!dataClass || !IronDome_IsKindOfClass(data, dataClass)) {
-        printf("[IronDome] Rejected property-list input with unexpected type.\n");
+        IronDome_LogRejectedInput("property-list type");
         return nil;
     }
 
     unsigned long dataLength = IronDome_ObjectLength(data);
     if (dataLength > IRON_MAX_PLIST_SIZE) {
-        printf("[IronDome] Rejected oversized property list (%lu bytes).\n",
-               dataLength);
+        IronDome_LogRejectedInput("oversized property list");
         return IronDome_GetSafeEmptyMutableDictionary();
     }
 
     id parsed = IronDome_Real_PlistWithData(self, command, data,
                                              options, format, error);
     if (!parsed) {
-        printf("[IronDome] Rejected malformed property list.\n");
+        IronDome_LogRejectedInput("malformed property list");
         return IronDome_GetSafeEmptyMutableDictionary();
     }
 
@@ -866,19 +880,14 @@ static void *IronDome_Loader(void *argument) {
         nanosleep(&retryDelay, NULL);
     }
 
-    printf("[IronDome] NSString getBytes fallback: %s\n",
+    printf("[IronDome] Protections: plist=%s, world-bounds=%s, ENet=%s, NSString fallback=%s.\n",
+           IronDome_PlistHookInstalled ? "ACTIVE" : "UNAVAILABLE",
+           IronDome_WorldHookInstalled ? "ACTIVE" : "UNAVAILABLE",
+           IronDome_ENetHookInstalled ? "ACTIVE" : "UNAVAILABLE",
            IronDome_GetBytesAvailable ? "AVAILABLE" : "UNAVAILABLE");
-    printf("[IronDome] Property-list validation: %s\n",
-           IronDome_PlistHookInstalled ? "ACTIVE" : "UNAVAILABLE");
-    printf("[IronDome] World block-request bounds: %s\n",
-           IronDome_WorldHookInstalled ? "ACTIVE" : "UNAVAILABLE");
-    printf("[IronDome] ENet connection filter: %s\n",
-           IronDome_ENetHookInstalled ? "ACTIVE" : "UNAVAILABLE");
 
-    if (IronDome_PlistHookInstalled || IronDome_WorldHookInstalled ||
-        IronDome_GetBytesAvailable || IronDome_ENetHookInstalled) {
-        printf("[IronDome] Input hardening initialisation finished.\n");
-    } else {
+    if (!IronDome_PlistHookInstalled && !IronDome_WorldHookInstalled &&
+        !IronDome_GetBytesAvailable && !IronDome_ENetHookInstalled) {
         printf("[IronDome] WARNING: No protections were installed.\n");
     }
 
