@@ -160,11 +160,22 @@ static void WE_Chat(const char* fmt, ...) {
     vsnprintf(buffer, sizeof(buffer), fmt, args);
     va_end(args);
 
-    if (!WE_U_Server || !WE_U_Real_Chat || !WE_U_MessageClient) return;
+    /* Console commands have no client recipient; log their reply once. */
+    if (!WE_U_MessageClient) {
+        fprintf(stderr, "%s\n", buffer);
+        return;
+    }
+    if (!WE_U_Server || !WE_U_Real_Chat) {
+        fprintf(stderr, "[WorldEdit] Could not deliver reply: chat method unavailable.\n");
+        return;
+    }
 
     id recipients = WE_RecipientsForClient(WE_U_MessageClient);
     id text = WE_MkStr(buffer);
-    if (!recipients || !text) return;
+    if (!recipients || !text) {
+        fprintf(stderr, "[WorldEdit] Could not create private command reply.\n");
+        return;
+    }
     WE_U_Real_Chat(WE_U_Server, sel_registerName(SEL_CHAT), text, 1, recipients);
 }
 
