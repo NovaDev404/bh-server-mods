@@ -7,7 +7,8 @@
  *
  * Drops one item at the issuing player's active Blockhead position.
  * Numeric IDs are passed directly to the game (0-65535); common building and
- * material names are resolved through the name table below.
+ * material names are resolved through the game's ItemType name helper when
+ * exported by the server, with a compatibility fallback table.
  *
  * Native DynamicWorld selector and ABI were inspected in blockheads_server171:
  *   createFreeBlockAtPosition:ofType:dataA:dataB:subItems:
@@ -60,6 +61,9 @@ typedef unsigned char (*GIVE_BoolGetterIMP)(id, SEL);
 typedef id (*GIVE_AllocIMP)(id, SEL);
 typedef id (*GIVE_InitIMP)(id, SEL);
 typedef void (*GIVE_DrainIMP)(id, SEL);
+typedef id (*GIVE_ItemTypeNameIMP)(int);
+
+static GIVE_ItemTypeNameIMP GIVE_ItemTypeName = NULL;
 
 /*
  * Names are normalised to lowercase alphanumeric characters, so entries such
@@ -284,6 +288,14 @@ static bool GIVE_NormalizeName(
     return used > 0;
 }
 
+static const char *GIVE_NameForItemType(int itemType) {
+    if (!GIVE_ItemTypeName) return NULL;
+
+    id nameObject = GIVE_ItemTypeName(itemType);
+    const char *name = GIVE_UTF8(nameObject);
+    return (name && *name) ? name : NULL;
+}
+
 static bool GIVE_ResolveItem(
     const char *argument,
     int *itemType,
@@ -350,6 +362,34 @@ static bool GIVE_ResolveItem(
             *itemType = GIVE_Items[i].itemType;
             if (displayName) *displayName = GIVE_Items[i].displayName;
             return true;
+        }
+    }
+
+    /*
+     * The inspected executable contains NSStringFromItemType(ItemType).
+     * Resolve the exported helper dynamically so the game remains the source
+     * of truth for item names instead of freezing a manually copied list.
+     * The ItemType enum in this build is bounded by ITEM_MAX; scan a generous
+     * range to include any values added by compatible server revisions.
+     */
+    if (GIVE_ItemTypeName) {
+        for (int candidate = 0; candidate < 4096; candidate++) {
+            const char *candidateName = GIVE_NameForItemType(candidate);
+            if (!candidateName) continue;
+
+            char candidateNormalized[GIVE_MAX_ITEM_NAME];
+            if (!GIVE_NormalizeName(
+                    candidateName,
+                    candidateNormalized,
+                    sizeof(candidateNormalized))) {
+                continue;
+            }
+
+            if (strcmp(name, candidateNormalized) == 0) {
+                *itemType = candidate;
+                if (displayName) *displayName = candidateName;
+                return true;
+            }
         }
     }
 
@@ -498,6 +538,27 @@ static void *GIVE_Install(void *unused) {
 
     Class serverClass = objc_getClass(GIVE_SERVER_CLASS);
     Class dynamicWorldClass = objc_getClass(GIVE_DYNAMIC_WORLD_CLASS);
+
+    /*
+     * The binary contains the ItemType-to-NSString helper. Try the plain
+     * symbol first, then the common Itanium C++ mangled forms.
+     */
+    GIVE_ItemTypeName = (GIVE_ItemTypeNameIMP)dlsym(
+        RTLD_DEFAULT, "NSStringFromItemType"
+    );
+    if (!GIVE_ItemTypeName) {
+        GIVE_ItemTypeName = (GIVE_ItemTypeNameIMP)dlsym(
+            RTLD_DEFAULT, "_Z20NSStringFromItemType8ItemType"
+        );
+    }
+    if (!GIVE_ItemTypeName) {
+        GIVE_ItemTypeName = (GIVE_ItemTypeNameIMP)dlsym(
+            RTLD_DEFAULT, "_ZL20NSStringFromItemType8ItemType"
+        );
+    }
+
+    fprintf(stderr, "[Give] Dynamic item-name lookup: %s\\n",
+            GIVE_ItemTypeName ? "available" : "unavailable; using fallback table");
     if (!serverClass || !dynamicWorldClass) {
         fprintf(stderr,
             "[Give] BHServer or DynamicWorld class not found.\n");
