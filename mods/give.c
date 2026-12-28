@@ -169,7 +169,6 @@ static id GIVE_RecipientsForClient(id clientID) {
 
 static void GIVE_SendMessage(id server, id clientID, const char *message) {
     if (!message) return;
-    fprintf(stderr, "%s\n", message);
     if (!server || !GIVE_RealChat) return;
 
     id recipients = GIVE_RecipientsForClient(clientID);
@@ -344,10 +343,6 @@ static bool GIVE_InstallItemTypeNameHelper(void) {
         return false;
     }
 
-    fprintf(stderr,
-            "[Give] Verified native item-name helper at 0x%" PRIxPTR
-            " (item IDs 1-%d).\n",
-            address, GIVE_MAX_ITEM_TYPE);
     return true;
 }
 
@@ -489,9 +484,6 @@ static void GIVE_DropItem(
 
     /* Keep the exact native call and arguments proven by GiveTest. */
     GIVE_CreateFreeBlockIMP spawn = (GIVE_CreateFreeBlockIMP)rawImp;
-    fprintf(stderr,
-            "[Give] Spawning %d item(s): type=%d pos=(%d,%d) blockhead=%p world=%p\n",
-            amount, itemType, position.x, position.y, blockhead, dynamicWorld);
 
     for (int i = 0; i < amount; i++) {
         spawn(
@@ -509,8 +501,6 @@ static void GIVE_DropItem(
         );
     }
 
-    fprintf(stderr, "[Give] Native drop calls completed: %d item(s).\n",
-            amount);
 
     id blockheadNameObject = GIVE_ObjectIvar(blockhead, "name");
     const char *blockheadName = GIVE_UTF8(blockheadNameObject);
@@ -570,8 +560,6 @@ static void GIVE_HandleCommand(
         return;
     }
 
-    fprintf(stderr, "[Give] Received command: %s (client=%p)\n",
-            raw, clientID);
 
     id pool = GIVE_CreatePool();
     char *arguments = save ? save : (char *)"";
@@ -652,16 +640,11 @@ static void GIVE_HandleCommand(
         snprintf(message, sizeof(message),
             "[Give] Unknown item: %.100s. Use an item name or numeric ID.",
             arguments);
-        fprintf(stderr, "[Give] Could not resolve item argument: %.100s\n",
-                arguments);
         GIVE_SendMessage(self, clientID, message);
         GIVE_DrainPool(pool);
         return;
     }
 
-    fprintf(stderr,
-            "[Give] Resolved item '%s' to type %d, amount %d.\n",
-            arguments, itemType, amount);
     GIVE_DropItem(self, clientID, itemType, displayName, amount);
     GIVE_DrainPool(pool);
 }
@@ -674,9 +657,6 @@ static void *GIVE_Install(void *unused) {
     Class dynamicWorldClass = objc_getClass(GIVE_DYNAMIC_WORLD_CLASS);
 
     bool itemNameHelperAvailable = GIVE_InstallItemTypeNameHelper();
-    fprintf(stderr, "[Give] Dynamic item-name lookup: %s\n",
-            itemNameHelperAvailable ? "available" :
-            "unavailable; named items are disabled");
     if (!serverClass || !dynamicWorldClass) {
         fprintf(stderr,
             "[Give] BHServer or DynamicWorld class not found.\n");
@@ -699,8 +679,6 @@ static void *GIVE_Install(void *unused) {
     const char *encoding = spawnMethod
         ? method_getTypeEncoding(spawnMethod)
         : "(selector not found)";
-    fprintf(stderr, "[Give] Native drop method type: %s\n",
-            encoding ? encoding : "(unknown)");
 
     if (!GIVE_ValidateDropMethod(spawnMethod)) {
         fprintf(stderr,
@@ -721,8 +699,6 @@ static void *GIVE_Install(void *unused) {
         GIVE_RealCommand =
             (GIVE_CommandIMP)method_getImplementation(commandMethod);
         method_setImplementation(commandMethod, (IMP)GIVE_HandleCommand);
-        fprintf(stderr, "[Give] /give command hook installed (original=%p new=%p).\n",
-                (void *)GIVE_RealCommand, (void *)GIVE_HandleCommand);
     } else {
         fprintf(stderr, "[Give] BHServer command method not found.\n");
     }
