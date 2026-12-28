@@ -40,6 +40,7 @@ static Size_GetoptLongOnlyIMP Size_OriginalGetoptLongOnly = NULL;
 static bool Size_LoadWorldHookInstalled = false;
 static bool Size_InitWorldHookInstalled = false;
 static int Size_TargetMacroWidth = 0;
+static bool Size_HookStatusLogged = false;
 
 static bool Size_ParseInteger(const char *text,
                               long minimum,
@@ -124,8 +125,6 @@ static void Size_HookLoadWorld(id self, SEL command,
         : worldWidthMacro;
 
     if (Size_TargetMacroWidth > 0) {
-        fprintf(stderr, "[WORLD-SIZE] Requesting world width: %d macro tiles.\n",
-                Size_TargetMacroWidth);
     }
 
     Size_OriginalLoadWorld(self, command, saveDict, saveID, port,
@@ -163,9 +162,6 @@ static id Size_HookInitWorld(id self, SEL command,
         int actualWidth = 0;
         if (Size_ReadIntIvar(result, "worldWidthMacro", &actualWidth)) {
             if (actualWidth != Size_TargetMacroWidth) {
-                fprintf(stderr,
-                        "[WORLD-SIZE] Initializer stored width %d (requested %d); leaving the constructed World untouched.\n",
-                        actualWidth, Size_TargetMacroWidth);
             }
         } else {
             fprintf(stderr,
@@ -230,6 +226,12 @@ static void Size_TryInstallHooks(void) {
 
     if (!Size_InitWorldHookInstalled)
         Size_InitWorldHookInstalled = Size_InstallInitWorldHook();
+
+    if (!Size_HookStatusLogged && Size_LoadWorldHookInstalled &&
+        Size_InitWorldHookInstalled) {
+        fprintf(stderr, "[WORLD-SIZE] World-size hooks ACTIVE.\\n");
+        Size_HookStatusLogged = true;
+    }
 }
 
 int getopt_long_only(int argc, char * const argv[],
