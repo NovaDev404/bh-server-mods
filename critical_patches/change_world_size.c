@@ -229,7 +229,7 @@ static void Size_TryInstallHooks(void) {
 
     if (!Size_HookStatusLogged && Size_LoadWorldHookInstalled &&
         Size_InitWorldHookInstalled) {
-        fprintf(stderr, "[WORLD-SIZE] World-size hooks ACTIVE.\\n");
+        fprintf(stderr, "[WORLD-SIZE] World-size hooks ACTIVE.\n");
         Size_HookStatusLogged = true;
     }
 }
