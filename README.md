@@ -126,6 +126,7 @@ clang -std=c11 -Wall -Wextra -Werror -pedantic tests/emoji_fix_test.c -o /tmp/em
 | `fill_chest_with_any_id` | Admin tool for filling chests with specific item IDs. |
 | `mob_spawner` | Adds custom mob-spawning mechanics. |
 | `pause_server_world` | Allows the world state to be frozen. |
+| `time` | Adds `/time HH:MM` to set the world's 24-hour clock. Moderators and admins can change it; anyone can use `/time` to view it. |
 | `place_banned_blocks` | Allows admins to place normally restricted blocks. |
 | `spawn_any_tree` | Adds custom tree-generation utilities. |
 | `world_edit` | Adds `/setblock`, `/fill`, `/del`, and `/replace` using direct coordinates. Requires the Coordinates mod; skips unloaded tiles. |
@@ -134,6 +135,8 @@ clang -std=c11 -Wall -Wextra -Werror -pedantic tests/emoji_fix_test.c -o /tmp/em
 | `server_tp_test` | Standalone debugging mod: `/tp test` uses the server-native teleport method to move the command sender 10 tiles right and 5 tiles up, without disconnecting. Load this instead of `teleportation` while testing. |
 | `freight_car_patch` / `portal_chest_patch` | Fixes or modifies item behaviour to prevent crashes or exploits. |
 | `player_limit_patch` | Raises the server and ENet 32-player caps. Select a maximum of 1–127 players when starting the world; defaults to 127. |
+
+Use `/time 1:00` or `/time 13:02` to set the in-game clock. The command accepts 24-hour times from `0:00` through `23:59`; `/time` displays the current world time. Changing the time requires moderator or admin permissions.
 
 The optional `player_limit_patch` targets the supplied `blockheads_server171` binary. It raises both the server-side 32-player check and ENet peer allocation, then sets the world maximum to your selected value (up to 127). It validates the expected machine-code signatures before changing them; other server builds may use different machine code and are not assumed compatible.
 
