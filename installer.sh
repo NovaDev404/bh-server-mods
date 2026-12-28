@@ -315,7 +315,7 @@ if [ -d "patches" ]; then
             
             print_progress "Compiling: $src_file -> $so_file..."
             
-            if clang -shared -fPIC -o "$so_file" "$src_file" -lobjc -ldl -lpthread -lz $INC_FLAGS -w; then
+            if clang -shared -fPIC -o "$so_file" "$src_file" -lobjc -ldl -lpthread -lz -lm $INC_FLAGS -w; then
                 print_success "Compiled: $so_file"
                 rm -f "$src_file"
                 print_status "Deleted source: $src_file"
