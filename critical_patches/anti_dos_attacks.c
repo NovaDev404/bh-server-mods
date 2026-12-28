@@ -147,7 +147,7 @@ static volatile unsigned long IronDome_ExcessConnectCount = 0;
 static void IronDome_LogRejectedInput(const char *reason) {
     unsigned long count = __sync_add_and_fetch(&IronDome_RejectedInputCount, 1);
     if (count <= 3UL || count % 100UL == 0UL) {
-        printf("[IronDome] Rejected suspicious input (%s; total=%lu).\\n",
+        printf("[IronDome] Rejected suspicious input (%s; total=%lu).\n",
                reason, count);
     }
 }
