@@ -200,10 +200,17 @@ static bool GIVE_StringEquals(id left, id right) {
 }
 
 static void GIVE_SendMessage(id server, const char *message) {
-    if (!server || !message || !GIVE_RealChat) return;
+    if (!server || !message) return;
+    if (!GIVE_RealChat) {
+        fprintf(stderr, "[Give] Cannot send reply: server chat method was not captured.\n");
+        return;
+    }
 
     id text = GIVE_String(message);
-    if (!text) return;
+    if (!text) {
+        fprintf(stderr, "[Give] Could not create NSString for reply.\n");
+        return;
+    }
 
     GIVE_RealChat(
         server,
@@ -410,6 +417,7 @@ static void GIVE_DropItem(
 
     id dynamicWorld = GIVE_GetDynamicWorld(server);
     if (!dynamicWorld) {
+        fprintf(stderr, "[Give] Drop aborted: DynamicWorld is nil.\n");
         GIVE_SendMessage(server,
             "[Give] The world's DynamicWorld is unavailable.");
         return;
@@ -417,6 +425,8 @@ static void GIVE_DropItem(
 
     id blockhead = GIVE_FindActiveBlockhead(dynamicWorld, clientID);
     if (!blockhead) {
+        fprintf(stderr, "[Give] Drop aborted: no active Blockhead for client %p.\n",
+                clientID);
         GIVE_SendMessage(server,
             "[Give] Could not find your active online Blockhead.");
         return;
@@ -462,6 +472,9 @@ static void GIVE_DropItem(
     }
 
     GIVE_CreateFreeBlockIMP spawn = (GIVE_CreateFreeBlockIMP)rawImp;
+    fprintf(stderr,
+            "[Give] Calling native drop: item=%d pos=(%d,%d) blockhead=%p world=%p\n",
+            itemType, position.x, position.y, blockhead, dynamicWorld);
     spawn(
         dynamicWorld,
         spawnSel,
@@ -475,6 +488,8 @@ static void GIVE_DropItem(
         0,
         blockhead
     );
+    fprintf(stderr, "[Give] Native drop call returned for item=%d.\n",
+            itemType);
 
     char message[192];
     if (displayName) {
@@ -496,17 +511,34 @@ static void GIVE_HandleCommand(
     id clientID
 ) {
     const char *raw = GIVE_UTF8(commandString);
-    if (!raw || strncasecmp(raw, "/give", 5) != 0 ||
-        (raw[5] != '\0' && raw[5] != ' ' && raw[5] != '\t')) {
+    if (!raw) {
         if (GIVE_RealCommand) {
             GIVE_RealCommand(self, command, commandString, clientID);
         }
         return;
     }
 
-    id pool = GIVE_CreatePool();
+    /*
+     * Match the command using the tokenisation strategy from the previously
+     * live-tested GiveTest hook. Preserve the full remainder for multi-word
+     * names such as "red brick".
+     */
+    char commandBuffer[256];
+    snprintf(commandBuffer, sizeof(commandBuffer), "%s", raw);
+    char *save = NULL;
+    char *commandName = strtok_r(commandBuffer, " \t\r\n", &save);
+    if (!commandName || strcasecmp(commandName, "/give") != 0) {
+        if (GIVE_RealCommand) {
+            GIVE_RealCommand(self, command, commandString, clientID);
+        }
+        return;
+    }
 
-    const char *argument = raw + 5;
+    fprintf(stderr, "[Give] Command handler received: %s (client=%p)\n",
+            raw, clientID);
+
+    id pool = GIVE_CreatePool();
+    const char *argument = save ? save : "";
     while (*argument && isspace((unsigned char)*argument)) argument++;
 
     if (!*argument) {
@@ -523,11 +555,15 @@ static void GIVE_HandleCommand(
         snprintf(message, sizeof(message),
             "[Give] Unknown or unsupported item: %.80s. Use a supported name or numeric ID.",
             argument);
+        fprintf(stderr, "[Give] Could not resolve item argument: %.100s\n",
+                argument);
         GIVE_SendMessage(self, message);
         GIVE_DrainPool(pool);
         return;
     }
 
+    fprintf(stderr, "[Give] Resolved '%.100s' to item type %d.\n",
+            argument, itemType);
     GIVE_DropItem(self, clientID, itemType, displayName);
     GIVE_DrainPool(pool);
 }
@@ -557,7 +593,7 @@ static void *GIVE_Install(void *unused) {
         );
     }
 
-    fprintf(stderr, "[Give] Dynamic item-name lookup: %s\\n",
+    fprintf(stderr, "[Give] Dynamic item-name lookup: %s\n",
             GIVE_ItemTypeName ? "available" : "unavailable; using fallback table");
     if (!serverClass || !dynamicWorldClass) {
         fprintf(stderr,
@@ -603,7 +639,8 @@ static void *GIVE_Install(void *unused) {
         GIVE_RealCommand =
             (GIVE_CommandIMP)method_getImplementation(commandMethod);
         method_setImplementation(commandMethod, (IMP)GIVE_HandleCommand);
-        printf("[Give] /give command hook installed.\n");
+        fprintf(stderr, "[Give] /give command hook installed (original=%p new=%p).\n",
+                (void *)GIVE_RealCommand, (void *)GIVE_HandleCommand);
     } else {
         fprintf(stderr, "[Give] BHServer command method not found.\n");
     }
